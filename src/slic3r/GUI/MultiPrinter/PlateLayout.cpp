@@ -7,12 +7,16 @@
 
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Model.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/Plater.hpp"
 
+#include <boost/log/trivial.hpp>
+
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <string>
 
@@ -61,7 +65,8 @@ PlateGeometry geometry_of(const DynamicPrintConfig& config)
 struct Entry
 {
     const PartPlate* plate = nullptr; // nullptr: the plate about to be added
-    std::string      printer;
+    std::string      printer;         // the row: the plate's machine, else its printer preset
+    std::string      preset;          // the plate's printer preset
     PlateGeometry    geometry;
 };
 
@@ -77,6 +82,7 @@ std::vector<Entry> entries(PartPlateList& plates, bool with_next)
         e.plate = i < count ? plates.get_plate(i) : nullptr;
         // A plate about to be added copies the current plate, whose set is the one loaded.
         e.geometry = geometry_of(plate_printer_config(e.plate, e.printer));
+        e.preset   = e.printer;
         // Owner's decision: one row per machine; plates without one go by printer.
         if (const MachineBinding machine = plate_machine(e.plate); !machine.empty())
             e.printer = "machine:" + machine.id;
@@ -91,10 +97,14 @@ bool can_lay_out()
            wxGetApp().preset_bundle != nullptr;
 }
 
+// Several rows, or plates of different printers in one row. A plate keeps its machine for a moment after
+// another printer was chosen for it (the machine is dropped once the printer is loaded): its row is still
+// the machine's, but it has another bed, so the rows must stay. Upstream's grid would give every plate the
+// selected plate's bed and move the objects of the other plates with their resized plates.
 bool uses_several_printers(const std::vector<Entry>& plates)
 {
     for (const Entry& e : plates)
-        if (e.plate != nullptr && e.printer != plates.front().printer)
+        if (e.plate != nullptr && (e.printer != plates.front().printer || e.preset != plates.front().preset))
             return true;
     return false;
 }
@@ -181,7 +191,7 @@ bool layout_changed(PartPlateList& plates)
     std::ostringstream signature;
     if (layout_active(plates))
         for (const Entry& e : entries(plates, false))
-            signature << e.plate << '|' << e.printer << '|' << e.geometry.width << 'x' << e.geometry.depth << ';';
+            signature << e.plate << '|' << e.printer << '|' << e.preset << '|' << e.geometry.width << 'x' << e.geometry.depth << ';';
     const bool changed = signature.str() != last;
     last               = signature.str();
     return changed;
@@ -213,6 +223,59 @@ void suspend_plate_layout(Plater& plater, bool suspend)
 }
 
 bool layout_is_temporary() { return temporary(); }
+
+std::vector<ObjectPlacement> note_object_placements(PartPlateList& plates, const Model& model)
+{
+    std::vector<ObjectPlacement> out;
+    if (!objects_follow_plates())
+        return out;
+    for (int o = 0; o < int(model.objects.size()); ++o)
+        for (int i = 0; i < int(model.objects[o]->instances.size()); ++i) {
+            const int index = plates.find_instance(o, i);
+            if (index < 0)
+                continue; // off the plates
+            PartPlate*        plate  = plates.get_plate(index);
+            const Vec3d       offset = model.objects[o]->instances[i]->get_offset();
+            const Vec3d       origin = plate->get_origin();
+            const BoundingBoxf3 bed  = plate->get_plate_box();
+            out.push_back({o, i, plate, Vec2d(offset.x() - origin.x(), offset.y() - origin.y()),
+                           Vec2d(bed.size().x(), bed.size().y()), offset});
+        }
+    return out;
+}
+
+bool keep_object_placements(PartPlateList& plates, Model& model, const std::vector<ObjectPlacement>& placements)
+{
+    const PartPlate* current = plates.get_curr_plate();
+    bool             moved   = false;
+    for (const ObjectPlacement& p : placements) {
+        if (p.object >= int(model.objects.size()) || p.instance >= int(model.objects[p.object]->instances.size()))
+            continue;
+        PartPlate* plate = nullptr;
+        for (int k = 0; k < plates.get_plate_count() && plate == nullptr; ++k)
+            if (plates.get_plate(k) == p.plate)
+                plate = plates.get_plate(k);
+        if (plate == nullptr)
+            continue;
+        ModelInstance*      instance = model.objects[p.object]->instances[p.instance];
+        const BoundingBoxf3 bed      = plate->get_plate_box();
+        const bool resized = std::abs(bed.size().x() - p.plate_size.x()) > EPSILON || std::abs(bed.size().y() - p.plate_size.y()) > EPSILON;
+        // The selected plate whose bed changed got another printer: upstream centres its objects on the new
+        // bed. Every other plate keeps its objects where they were on it.
+        if (!(plate == current && resized)) {
+            const Vec3d origin = plate->get_origin();
+            const Vec3d now    = instance->get_offset();
+            const Vec3d spot(origin.x() + p.on_plate.x(), origin.y() + p.on_plate.y(), now.z());
+            if ((now - spot).norm() > EPSILON) {
+                instance->set_offset(spot);
+                BOOST_LOG_TRIVIAL(info) << "[multi-printer] object " << p.object << " instance " << p.instance
+                                        << " put back where it was on plate " << plate->get_index();
+            }
+        }
+        moved |= (instance->get_offset() - p.offset).norm() > EPSILON;
+    }
+    return moved;
+}
 
 } // namespace MultiPrinterGui
 } // namespace GUI

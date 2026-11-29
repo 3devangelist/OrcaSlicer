@@ -17,8 +17,12 @@
 #include <vector>
 
 namespace Slic3r {
+
+class Model;
+
 namespace GUI {
 
+class PartPlate;
 class PartPlateList;
 
 namespace MultiPrinterGui {
@@ -55,6 +59,28 @@ bool layout_changed(PartPlateList& plates);
 // True while the plates are laid out on upstream's grid for a file and back (suspend_plate_layout):
 // a temporary move, so nothing that belongs to the plates (wipe tower positions) may be reset.
 bool layout_is_temporary();
+
+// Owner's idea (2026-11-11): before the beds change (a printer chosen for a plate, a plate's machine
+// changed), note where every object sits on its plate; afterwards, put back any that left that spot.
+// Plates can move and resize more than once in between, and an object that went with its plate and back
+// must end where it was. Only the selected plate, when its bed changed (it got another printer), keeps
+// upstream's behaviour: its objects are centred on the new bed.
+struct ObjectPlacement
+{
+    int              object   = 0;
+    int              instance = 0;
+    const PartPlate* plate    = nullptr;
+    Vec2d            on_plate;   // offset from the plate's origin
+    Vec2d            plate_size; // the plate's bed
+    Vec3d            offset;     // where the instance was
+};
+
+// Empty when objects do not follow their plates (feature off, or a file with the rows being opened).
+std::vector<ObjectPlacement> note_object_placements(PartPlateList& plates, const Model& model);
+
+// Puts the objects back (see ObjectPlacement). True when any of them is not where it was before: the 3D
+// view must reload its objects, or it keeps drawing them where they were in between.
+bool keep_object_placements(PartPlateList& plates, Model& model, const std::vector<ObjectPlacement>& placements);
 
 } // namespace MultiPrinterGui
 } // namespace GUI
