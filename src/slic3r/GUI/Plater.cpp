@@ -15464,6 +15464,8 @@ void Plater::priv::set_bed_shape(const Pointfs       &shape,
         double z = config->opt_float("printable_height");
 
         const bool objects_follow = MultiPrinterGui::objects_follow_plates(); // [multi-printer] objects stay on their plate
+        // [multi-printer] where every object is on its plate, to keep it there (keep_object_placements below)
+        const auto placements = MultiPrinterGui::note_object_placements(partplate_list, model);
         partplate_list.reset_size(max.x() - min.x() - Bed3D::Axes::DefaultTipRadius, max.y() - min.y() - Bed3D::Axes::DefaultTipRadius, z,
                                   true, false, objects_follow);
         if (plate_layout_changed) partplate_list.update_all_plates_pos_and_size(objects_follow, false, true); // [multi-printer] rows changed
@@ -15477,6 +15479,11 @@ void Plater::priv::set_bed_shape(const Pointfs       &shape,
             // plate's slicing result (selecting a plate, saving a project).
             if (!objects_follow)
                 partplate_list.reload_all_objects();
+            // Objects moved with their plates, maybe more than once: each goes back to its spot on its plate,
+            // and the 3D view draws them where they are now (a bed change from set_plate_machine is not
+            // followed by Plater::update(), which would reload them).
+            if (MultiPrinterGui::keep_object_placements(partplate_list, model, placements) && view3D)
+                view3D->reload_scene(false);
             if (view3D) {
                 view3D->get_canvas3d()->remove_raycasters_for_picking(SceneRaycaster::EType::Bed);
                 partplate_list.register_raycasters_for_picking(*view3D->get_canvas3d());
