@@ -15,6 +15,15 @@ This is a test phase: expect bugs, and keep backups of your projects.
 - No printer, filament or process profiles of anyone are included beyond
   OrcaSlicer's standard system profiles: import or create your own.
 
+### What's new in this build
+
+- **Objects stay on their plates when a bed changes.** Before, choosing a much
+  larger printer for one plate (for example from an A1 mini to a 600 mm
+  printer) moved the objects of the other plates, and they could end up off
+  their plate. Now every object keeps its place on its own plate.
+- **A new plate takes the printer of the plate it comes from**, and is placed
+  in that printer's row.
+
 ### Turn it on
 
 The feature is off by default, so the app works like the official OrcaSlicer
@@ -104,6 +113,15 @@ projetos.
   OrcaSlicer. Arranca com `--mcp` (opcional: `--mcp-port <porta>`).
 - Não traz perfis de impressora, filamento ou processo de ninguém além dos
   perfis de sistema normais do OrcaSlicer: importe ou crie os seus.
+
+### Novidades desta versão
+
+- **Os objetos ficam nas suas placas quando uma base muda.** Antes, escolher
+  uma impressora muito maior para uma placa (por exemplo passar de uma A1 mini
+  para uma de 600 mm) mexia nos objetos das outras placas, que podiam ficar
+  fora da sua placa. Agora cada objeto mantém o seu lugar na sua placa.
+- **Uma placa nova fica com a impressora da placa de onde parte**, e é
+  colocada na fila dessa impressora.
 
 ### Como ligar
 
