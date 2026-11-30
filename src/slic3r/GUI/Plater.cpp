@@ -22571,7 +22571,10 @@ void Plater::config_change_notification(const DynamicPrintConfig &config, const 
 
 void Plater::on_config_change(const DynamicPrintConfig &config)
 {
-    ++p->project_revision;
+    // [multi-printer] Selecting a plate loads its own presets, which edits nothing in the project: Slice All
+    // selects each plate in turn, and an MCP slice would otherwise be superseded by its own plate changes.
+    if (!MultiPrinterGui::is_swapping_presets())
+        ++p->project_revision;
     bool update_scheduled = false;
     bool bed_shape_changed = false;
     bool exclusion_preview_changed = false;
