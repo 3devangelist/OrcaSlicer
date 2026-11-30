@@ -1031,6 +1031,10 @@ ProjectSaveScope::ProjectSaveScope(Plater& plater, bool keep_rows)
     // Objects are written where upstream's grid puts their plates, so upstream OrcaSlicer opens the
     // file with every object on its plate (PlateLayout.cpp). Not for backups (no plate moves every few
     // seconds while the user works) nor sliced files (moving objects drops their slicing results).
+    // Nor when a plate's bed is bigger than the first plate's: its objects would not fit in upstream's grid,
+    // and would open on another plate or off their spot. Only upstream OrcaSlicer loses then, since it
+    // cannot show two bed sizes anyway.
+    keep_rows              = keep_rows || !grid_holds_every_plate(plater.get_partplate_list());
     const bool rows_layout = keep_rows && layout_active(plater.get_partplate_list());
     if (!keep_rows)
         suspend_plate_layout(plater, true);
