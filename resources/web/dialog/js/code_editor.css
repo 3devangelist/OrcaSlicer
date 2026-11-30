@@ -8,10 +8,10 @@
   --code-fg: var(--orca-fg, #262e30);
   --code-muted: var(--orca-muted, #6b7478);
   --code-rule: var(--border, #dcdfe1);
-  --code-accent: var(--orca-accent, #009688);
-  --code-accent-tint: var(--plugin-source-mine-bg, rgba(0, 150, 136, 0.12));
+  --code-accent: var(--orca-accent, #FF6D00);
+  --code-accent-tint: var(--plugin-source-mine-bg, rgba(255, 109, 0, 0.12));
   --code-gutter: #f6f7f8;
-  --code-selection: rgba(0, 150, 136, 0.22);
+  --code-selection: rgba(255, 109, 0, 0.22);
   --code-font: "Cascadia Code", Consolas, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
   --code-key: #00796b;
   --code-string: #8a4b08;
@@ -26,14 +26,14 @@
 }
 :root[data-orca-theme="dark"] {
   --code-gutter: #28282c;
-  --code-selection: rgba(0, 150, 136, 0.35);
-  --code-key: #4db6ac;
+  --code-selection: rgba(255, 109, 0, 0.35);
+  --code-key: #ff6d00;
   --code-string: #d9a35f;
   --code-number: #b79af0;
   --code-punct: #7f858b;
   --code-comment: #858a90;
   --code-keyword: #7cb4f0;
-  --code-builtin: #4db6ac;
+  --code-builtin: #ff6d00;
   --code-pop-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
 }
 
