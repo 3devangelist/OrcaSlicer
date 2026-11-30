@@ -1,12 +1,17 @@
 #include "McpProtocol.hpp"
-#include "McpTypes.hpp"
+#include "McpArguments.hpp"
+
+#include "slic3r/GUI/CommandCatalog.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
-#include <set>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +31,8 @@ constexpr int kHeaderMismatch   = -32020;
 constexpr int kUnsupportedProto = -32022;
 
 constexpr const char* kMetaVersion = "io.modelcontextprotocol/protocolVersion";
+// The _meta key of a tools/call that asks for the reply's numbers whole: true.
+constexpr const char* kExactNumbers = "orcaslicer/exact_numbers";
 constexpr const char* kMetaServer  = "io.modelcontextprotocol/serverInfo";
 // How long a modern client may cache the tool list and discovery result. The catalog is fixed for
 // the life of the process, so the value only bounds how long a stale client survives a restart into
@@ -52,6 +59,35 @@ json supported_versions()
     return v;
 }
 
+// A number as a client reads it. Replies carry numbers to be read rather than recomputed, and a double's
+// last digits there are noise that costs tokens and says nothing: float32 mesh coordinates
+// (60.001007080078125), sums (134.99999999999994), a kernel's zero (4.440892098500626e-16). A number keeps
+// 4 decimals (0.1 um in mm), or 3 significant digits where that is more (a tolerance of 1.5e-05); below
+// 1e-9 it is 0, and -0 is 0. A value too large for its decimals to matter is left as it is. Scripts, replays
+// and plugins read a reply's data unrounded: only what a client is sent is rounded, and a client that computes with
+// the numbers, such as a test checking a sketch to 1e-9, asks for them whole (kExactNumbers).
+double reply_number(double v)
+{
+    const double a = std::abs(v);
+    if (!std::isfinite(v) || a >= 1e11)
+        return v;
+    if (a < 1e-9)
+        return 0.;
+    const int    decimals = a >= 0.1 ? 4 : std::max(4, 2 - int(std::floor(std::log10(a))));
+    const double scale    = std::pow(10., decimals);
+    return std::round(v * scale) / scale + 0.; // + 0. turns -0 into 0
+}
+
+json reply_numbers(json j)
+{
+    if (j.is_number_float())
+        return reply_number(j.get<double>());
+    if (j.is_structured())
+        for (json& item : j)
+            item = reply_numbers(std::move(item));
+    return j;
+}
+
 int base64_value(char c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';
@@ -62,276 +98,27 @@ int base64_value(char c)
     return -1;
 }
 
-// Levenshtein distance, for "did you mean" suggestions on short identifiers.
-std::size_t edit_distance(const std::string& a, const std::string& b)
-{
-    std::vector<std::size_t> row(b.size() + 1);
-    for (std::size_t j = 0; j <= b.size(); ++j)
-        row[j] = j;
-    for (std::size_t i = 1; i <= a.size(); ++i) {
-        std::size_t diag = row[0];
-        row[0]           = i;
-        for (std::size_t j = 1; j <= b.size(); ++j) {
-            const std::size_t up = row[j];
-            row[j]               = std::min({row[j] + 1, row[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
-            diag                 = up;
-        }
-    }
-    return row[b.size()];
-}
-
-std::string json_type_name(const json& v)
-{
-    if (v.is_boolean()) return "boolean";
-    if (v.is_number_integer() || v.is_number_unsigned()) return "integer";
-    if (v.is_number()) return "number";
-    if (v.is_string()) return "string";
-    if (v.is_array()) return "array";
-    if (v.is_object()) return "object";
-    return "null";
-}
-
-bool type_matches(const json& value, const json& type)
-{
-    if (type.is_array())
-        return std::any_of(type.begin(), type.end(), [&](const json& t) { return type_matches(value, t); });
-    if (!type.is_string())
-        return true;
-    const std::string t = type.get<std::string>();
-    if (t == "number")
-        return value.is_number();
-    if (t == "integer")
-        return value.is_number_integer() || value.is_number_unsigned() ||
-               (value.is_number_float() && value.get<double>() == double(int64_t(value.get<double>())));
-    return json_type_name(value) == t;
-}
-
-std::string validate_value(const json& schema, const json& value, const std::string& path)
-{
-    if (!schema.is_object())
-        return {};
-    if (auto it = schema.find("type"); it != schema.end() && !type_matches(value, *it))
-        return path + " must be of type " + (it->is_string() ? it->get<std::string>() : it->dump()) + ", got " + json_type_name(value);
-    if (auto it = schema.find("enum"); it != schema.end() && it->is_array() &&
-        std::find(it->begin(), it->end(), value) == it->end())
-        return path + " must be one of " + it->dump();
-    if (value.is_number()) {
-        if (auto it = schema.find("minimum"); it != schema.end() && value.get<double>() < it->get<double>())
-            return path + " must be >= " + it->dump();
-        if (auto it = schema.find("maximum"); it != schema.end() && value.get<double>() > it->get<double>())
-            return path + " must be <= " + it->dump();
-    }
-    if (value.is_array()) {
-        if (auto it = schema.find("items"); it != schema.end())
-            for (std::size_t i = 0; i < value.size(); ++i)
-                if (std::string err = validate_value(*it, value[i], path + "[" + std::to_string(i) + "]"); !err.empty())
-                    return err;
-    }
-    if (value.is_object() && schema.contains("properties")) {
-        const json& props = schema["properties"];
-        if (auto it = schema.find("required"); it != schema.end() && it->is_array())
-            for (const json& key : *it)
-                if (key.is_string() && !value.contains(key.get<std::string>()))
-                    return (path.empty() ? std::string() : path + ".") + key.get<std::string>() + " is required";
-        const bool closed = schema.value("additionalProperties", true) == false;
-        for (auto it = value.begin(); it != value.end(); ++it) {
-            const std::string child = path.empty() ? it.key() : path + "." + it.key();
-            if (auto p = props.find(it.key()); p != props.end()) {
-                if (std::string err = validate_value(*p, it.value(), child); !err.empty())
-                    return err;
-            } else if (closed) {
-                std::vector<std::string> names;
-                for (auto k = props.begin(); k != props.end(); ++k)
-                    names.push_back(k.key());
-                return "unknown argument " + child + " (accepted: " + json(names).dump() + ")";
-            }
-        }
-    }
-    return {};
-}
-
-// Argument names agents reach for in place of the ones the tools take, each with the names it may
-// stand for, tried in order.
-const std::vector<std::pair<std::string, std::vector<std::string>>>& argument_aliases()
-{
-    static const std::vector<std::pair<std::string, std::vector<std::string>>> aliases{
-        {"ref", {"target"}},       {"target", {"root"}},     {"key", {"keys"}},     {"text", {"value"}},
-        {"action", {"id", "button"}}, {"object", {"objects"}}, {"plate", {"plates"}}, {"filter", {"query"}},
-        {"settings", {"values"}},
-    };
-    return aliases;
-}
-
-bool type_includes(const json& type, const char* name)
-{
-    return type.is_array() ? std::find(type.begin(), type.end(), name) != type.end() : type == name;
-}
-
-// A value in another JSON form than its schema's: a number, boolean, array or object written as a
-// string ("2", "true", "[1, 2]"), a plate index as a string where a name may also go ("0" for
-// "current" | index), or a single item where an array is wanted.
-void coerce_value(const json& schema, json& value)
-{
-    if (!schema.is_object() || !schema.contains("type"))
-        return;
-    const json& type = schema["type"];
-    if (value.is_string()) {
-        json parsed = json::parse(value.get<std::string>(), nullptr, /*allow_exceptions=*/false);
-        if (!parsed.is_discarded() && ((!type_matches(value, type) && type_matches(parsed, type)) ||
-                                       (type_includes(type, "integer") && parsed.is_number_integer()))) {
-            value = std::move(parsed);
-            return;
-        }
-    }
-    if (type == "array" && !value.is_array()) {
-        json item = value;
-        if (schema.contains("items"))
-            coerce_value(schema["items"], item);
-        json wrapped = json::array({std::move(item)});
-        if (validate_value(schema, wrapped, "").empty())
-            value = std::move(wrapped);
-    }
-}
-
 } // namespace
 
-void normalize_arguments(const json& schema, json& args)
-{
-    if (!args.is_object() || !schema.is_object() || !schema.contains("properties"))
-        return;
-    const json& props = schema["properties"];
-    for (const auto& [alias, names] : argument_aliases()) {
-        if (!args.contains(alias) || props.contains(alias))
-            continue;
-        // Only where the value fits: ui_click's action "click" is no button, and its error should name action.
-        for (const std::string& name : names) {
-            if (!props.contains(name) || args.contains(name))
-                continue;
-            json value = args[alias];
-            coerce_value(props[name], value);
-            if (validate_value(props[name], value, name).empty()) {
-                args[name] = std::move(value);
-                args.erase(alias);
-                break;
-            }
-        }
-    }
-    for (auto it = args.begin(); it != args.end(); ++it)
-        if (auto p = props.find(it.key()); p != props.end())
-            coerce_value(*p, it.value());
-    // A value outside its own enum that the enum of one other argument, which the call leaves out,
-    // takes: set_view's view "front" is its camera. The schema keeps each enum to its own values,
-    // as listing them under both names would have agents give a value to the wrong one.
-    std::vector<std::pair<std::string, std::string>> moves;
-    for (const auto& [key, value] : args.items()) {
-        const auto own = props.find(key);
-        if (own == props.end() || !own->contains("enum") || validate_value(*own, value, key).empty())
-            continue;
-        std::vector<std::string> fits;
-        for (const auto& [name, prop] : props.items())
-            if (!args.contains(name) && prop.contains("enum") && validate_value(prop, value, name).empty())
-                fits.push_back(name);
-        if (fits.size() == 1)
-            moves.emplace_back(key, fits.front());
-    }
-    for (const auto& [from, to] : moves)
-        if (!args.contains(to)) {
-            args[to] = std::move(args[from]);
-            args.erase(from);
-        }
-}
+// ---- tool_call ----------------------------------------------------------------
 
-// ---- ToolRegistry ------------------------------------------------------------
-
-ToolLane tool_lane(const std::string& name)
+std::optional<ToolFailure> resolve_call(const CommandCatalog& catalog, std::shared_ptr<const NativeCommand>& command, json& args)
 {
-    static const std::set<std::string> core{"get_state",   "wait",          "cancel",          "get_log",
-                                            "run_script",  "export_script", "dialog_respond",  "dialog_auto_answer",
-                                            "run_python",  "python_api"};
-    static const std::set<std::string> ui{"ui_snapshot",     "ui_click",       "ui_input",         "ui_key",       "ui_mouse",
-                                          "gizmo_file",      "webview_eval",   "set_view",         "screenshot",   "start_recording",
-                                          "stop_recording",  "encode_recording", "list_actions",   "run_action",   "select"};
-    if (core.count(name) != 0)
-        return ToolLane::Core;
-    if (ui.count(name) != 0)
-        return ToolLane::Ui;
-    return ToolLane::Api;
-}
-
-const char* lane_name(ToolLane lane)
-{
-    switch (lane) {
-    case ToolLane::Core: return "core";
-    case ToolLane::Ui: return "ui";
-    case ToolLane::Api: break;
-    }
-    return "api";
-}
-
-void ToolRegistry::add(ToolDef def)
-{
-    def.lane                 = tool_lane(def.name);
-    const std::string tag    = std::string("[") + lane_name(def.lane) + "] ";
-    // A def copied from the registry and added again already has its tag.
-    if (def.description.compare(0, tag.size(), tag) != 0)
-        def.description.insert(0, tag);
-    auto it = std::find_if(m_tools.begin(), m_tools.end(), [&](const ToolDef& t) { return t.name == def.name; });
-    if (it != m_tools.end())
-        *it = std::move(def);
-    else
-        m_tools.push_back(std::move(def));
-}
-
-const ToolDef* ToolRegistry::find(const std::string& name) const
-{
-    auto it = std::find_if(m_tools.begin(), m_tools.end(), [&](const ToolDef& t) { return t.name == name; });
-    return it == m_tools.end() ? nullptr : &*it;
-}
-
-std::shared_ptr<const ToolDef> ToolRegistry::lookup(const std::string& name) const
-{
-    if (const ToolDef* def = find(name))
-        return std::shared_ptr<const ToolDef>(std::shared_ptr<const ToolDef>(), def);
-    return m_dynamic ? m_dynamic(name) : nullptr;
-}
-
-std::string resolve_api_call(const ToolRegistry& registry, std::shared_ptr<const ToolDef>& def, json& args)
-{
-    if (!def || def->name != "api_call")
-        return {};
-    const std::string target = args.value("tool", std::string());
-    std::shared_ptr<const ToolDef> inner = registry.lookup(target);
-    if (!inner) {
-        std::string message = "Unknown tool: " + target;
-        if (const auto close = registry.similar(target); !close.empty())
-            message += " (did you mean " + close.front() + "?)";
-        return message;
-    }
-    if (inner->name == "api_call")
-        return "api_call calls another tool, not itself";
+    if (!command || command->key != "tool_call")
+        return std::nullopt;
+    const std::string                    target = args.value("tool", std::string());
+    std::shared_ptr<const NativeCommand> inner  = catalog.lookup(target);
+    if (!inner)
+        return ToolFailure(catalog.unknown_command(target, /*suggest=*/true), {{"code", catalog.unknown_command_code(target)}});
+    if (inner->key == "tool_call")
+        return ToolFailure("tool_call calls another tool, not itself", {{"code", "invalid_argument"}});
     json inner_args = args.contains("args") && args["args"].is_object() ? args["args"] : json::object();
-    normalize_arguments(inner->input_schema, inner_args);
-    if (std::string err = validate_arguments(inner->input_schema, inner_args); !err.empty())
-        return "Invalid arguments for " + target + ": " + err;
-    def  = std::move(inner);
-    args = std::move(inner_args);
-    return {};
+    if (std::string err = argument_error(*inner, inner_args); !err.empty())
+        return argument_refusal(inner->key, err);
+    command = std::move(inner);
+    args    = std::move(inner_args);
+    return std::nullopt;
 }
-
-std::vector<std::string> ToolRegistry::similar(const std::string& name, std::size_t limit) const
-{
-    std::vector<std::pair<std::size_t, std::string>> scored;
-    for (const ToolDef& t : m_tools)
-        scored.emplace_back(t.name.find(name) != std::string::npos ? 0 : edit_distance(name, t.name), t.name);
-    std::sort(scored.begin(), scored.end());
-    std::vector<std::string> out;
-    for (const auto& [score, n] : scored)
-        if (out.size() < limit && score <= std::max<std::size_t>(3, name.size() / 2))
-            out.push_back(n);
-    return out;
-}
-
-std::string validate_arguments(const json& schema, const json& args) { return validate_value(schema, args, ""); }
 
 std::string decode_header_value(const std::string& value)
 {
@@ -358,34 +145,35 @@ std::string decode_header_value(const std::string& value)
 
 // ---- McpProtocol --------------------------------------------------------------
 
-McpProtocol::McpProtocol(const ToolRegistry& registry, ToolCaller& caller, ServerInfo info)
-    : m_registry(registry), m_caller(caller), m_info(std::move(info))
+McpProtocol::McpProtocol(const CommandCatalog& catalog, ToolCaller& caller, ServerInfo info)
+    : m_catalog(catalog), m_caller(caller), m_info(std::move(info))
 {}
 
-json McpProtocol::tool_to_json(const ToolDef& def)
+json McpProtocol::tool_to_json(const NativeCommand& def)
 {
-    json t{{"name", def.name}, {"description", def.description}, {"inputSchema", def.input_schema}};
+    json t{{"name", def.key}, {"description", def.description}, {"inputSchema", def.input_schema}};
+    // The tool's own title, which protocol 2025-06-18 added and every version this server speaks has; the older
+    // annotations.title it takes precedence over would only repeat it.
     if (!def.title.empty())
         t["title"] = def.title;
     t["annotations"] = {{"readOnlyHint", def.read_only},
                         {"destructiveHint", def.destructive},
                         {"idempotentHint", def.idempotent},
                         {"openWorldHint", def.open_world}};
-    if (!def.title.empty())
-        t["annotations"]["title"] = def.title;
     return t;
 }
 
-json McpProtocol::result_to_json(const ToolResult& result)
+json McpProtocol::result_to_json(const ToolResult& result, bool exact)
 {
-    json content = json::array();
+    const auto text_of = [exact](const json& data) { return (exact ? data : reply_numbers(data)).dump(); };
+    json       content = json::array();
     if (result.is_error) {
         std::string text = result.message;
         if (!result.data.is_null() && !(result.data.is_object() && result.data.empty()))
-            text += "\n" + result.data.dump();
+            text += "\n" + text_of(result.data);
         content.push_back({{"type", "text"}, {"text", text}});
     } else {
-        content.push_back({{"type", "text"}, {"text", result.data.dump()}});
+        content.push_back({{"type", "text"}, {"text", text_of(result.data)}});
     }
     for (const json& block : result.content)
         content.push_back(block);
@@ -397,37 +185,78 @@ json McpProtocol::result_to_json(const ToolResult& result)
 
 json McpProtocol::tools_list() const
 {
-    // Core first, then the API lane an agent should prefer, then the UI lane; registration order within each.
+    // The listed commands, in the order they were added.
     json tools = json::array();
-    for (const ToolLane lane : {ToolLane::Core, ToolLane::Api, ToolLane::Ui})
-        for (const ToolDef& def : m_registry.tools())
-            if (def.lane == lane)
-                tools.push_back(tool_to_json(def));
+    for (const NativeCommand& def : m_catalog.commands())
+        if (def.listed)
+            tools.push_back(tool_to_json(def));
     return tools;
 }
 
-json McpProtocol::call_tool(const json& params, bool& unknown_tool, std::string& unknown_name)
+void McpProtocol::client_seen(const json& params)
 {
-    unknown_tool          = false;
-    const std::string              name = params.value("name", "");
-    std::shared_ptr<const ToolDef> def  = m_registry.lookup(name);
+    const auto info = params.find("clientInfo");
+    if (info == params.end() || !info->is_object() || !info->contains("name") || !info->at("name").is_string())
+        return;
+    const std::string name = info->at("name").get<std::string>();
+    if (name.empty())
+        return;
+    std::lock_guard<std::mutex> lock(m_clients_mutex);
+    m_clients.insert(name);
+}
+
+std::string McpProtocol::client_label() const
+{
+    std::lock_guard<std::mutex> lock(m_clients_mutex);
+    return m_clients.size() == 1 ? *m_clients.begin() : std::string();
+}
+
+void McpProtocol::refused(const std::string& tool, const json& origin, const ToolResult& error) const
+{
+    if (!m_on_refused)
+        return;
+    try {
+        m_on_refused(tool, origin, error);
+    } catch (...) {
+        // Whoever listens, the client still gets its reply.
+    }
+}
+
+json McpProtocol::call_tool(const json& message, const std::string& client, bool& unknown_tool, std::string& unknown_name)
+{
+    unknown_tool                              = false;
+    const json&                          params = message["params"];
+    const std::string                    name   = params.value("name", "");
+    const json                           origin{{"source", "agent"}, {"client", client}, {"request", message}};
+    std::shared_ptr<const NativeCommand> def = m_catalog.lookup(name);
     if (def == nullptr) {
         unknown_tool = true;
         unknown_name = name;
+        refused(name, origin, ToolResult::error(m_catalog.unknown_command(name)));
         return json();
     }
+    const auto refuse = [&](const std::string& tool, const ToolFailure& f) {
+        const ToolResult r = ToolResult::error(f.what(), f.details);
+        refused(tool, origin, r);
+        return result_to_json(r);
+    };
     json args = params.contains("arguments") && !params["arguments"].is_null() ? params["arguments"] : json::object();
     if (!args.is_object())
-        return result_to_json(ToolResult::error("arguments must be an object"));
-    normalize_arguments(def->input_schema, args);
-    if (std::string err = validate_arguments(def->input_schema, args); !err.empty())
-        return result_to_json(ToolResult::error("Invalid arguments: " + err));
-    if (std::string err = resolve_api_call(m_registry, def, args); !err.empty())
-        return result_to_json(ToolResult::error(err));
+        return refuse(def->key, argument_refusal(def->key, "arguments must be an object"));
+    if (std::string err = argument_error(*def, args); !err.empty())
+        return refuse(def->key, argument_refusal(def->key, err));
+    // A tool_call it cannot resolve is the call of the tool it names, where it names one.
+    const std::string named = args.contains("tool") && args["tool"].is_string() ? args["tool"].get<std::string>() : std::string();
+    const std::string outer = def->key;
+    if (const std::optional<ToolFailure> refusal = resolve_call(m_catalog, def, args))
+        return refuse(outer == "tool_call" && !named.empty() ? named : outer, *refusal);
+    const auto meta  = params.find("_meta");
+    const bool exact = meta != params.end() && meta->is_object() && meta->contains(kExactNumbers) &&
+                       meta->at(kExactNumbers) == true;
     try {
-        return result_to_json(m_caller.call(*def, args));
+        return result_to_json(m_caller.call(*def, args, origin), exact);
     } catch (const ToolFailure& f) {
-        return result_to_json(ToolResult::error(f.what(), f.details));
+        return result_to_json(ToolResult::error(f.what(), f.details), exact);
     } catch (const std::exception& e) {
         return result_to_json(ToolResult::error(std::string("Internal error: ") + e.what()));
     }
@@ -458,21 +287,32 @@ PostReply McpProtocol::handle_post(const PostRequest& request)
     const std::string method = msg["method"].get<std::string>();
     if (msg.contains("params") && !msg["params"].is_object())
         return reply(200, error_body(id, kInvalidParams, "params must be an object"));
-    const json params = msg.contains("params") ? msg["params"] : json::object();
+    // The message as the handlers read it: params, checked here, an empty object when there are none.
+    if (!msg.contains("params"))
+        msg["params"] = json::object();
+    const json& params = msg["params"];
+    // The member a method reads as a string (the header check and the dispatch call value() on it, which throws for
+    // any other type) is refused here as a parameter error, rather than escaping as an internal one.
+    const char* const text_key = method == "resources/read" ? "uri" : method == "tools/call" || method == "prompts/get" ? "name" : nullptr;
+    if (text_key != nullptr && params.contains(text_key) && !params[text_key].is_string())
+        return reply(200, error_body(id, kInvalidParams, std::string(text_key) + " must be a string"));
 
     try {
         if (params.contains("_meta") && params["_meta"].is_object() && params["_meta"].contains(kMetaVersion)) {
             const json& v = params["_meta"][kMetaVersion];
-            return handle_modern(id, method, params, v.is_string() ? v.get<std::string>() : v.dump(), request);
+            return handle_modern(msg, v.is_string() ? v.get<std::string>() : v.dump(), request);
         }
-        return handle_legacy(id, method, params, request);
+        return handle_legacy(msg, request);
     } catch (const std::exception& e) {
         return reply(500, error_body(id, kInternalError, e.what()));
     }
 }
 
-PostReply McpProtocol::handle_legacy(const json& id, const std::string& method, const json& params, const PostRequest& request)
+PostReply McpProtocol::handle_legacy(const json& message, const PostRequest& request)
 {
+    const json&       id     = message["id"];
+    const std::string method = message["method"].get<std::string>();
+    const json&       params = message["params"];
     const auto& versions = legacy_versions();
     if (method != "initialize" && !request.protocol_version.empty() &&
         std::find(versions.begin(), versions.end(), request.protocol_version) == versions.end())
@@ -480,6 +320,7 @@ PostReply McpProtocol::handle_legacy(const json& id, const std::string& method, 
                                      {{"supported", versions}}));
 
     if (method == "initialize") {
+        client_seen(params);
         const std::string requested  = params.value("protocolVersion", "");
         const bool        supported  = std::find(versions.begin(), versions.end(), requested) != versions.end();
         json              server_info{{"name", m_info.name}, {"title", m_info.title}, {"version", m_info.version}};
@@ -495,21 +336,23 @@ PostReply McpProtocol::handle_legacy(const json& id, const std::string& method, 
     if (method == "tools/call") {
         bool        unknown = false;
         std::string name;
-        json        result = call_tool(params, unknown, name);
+        json        result = call_tool(message, client_label(), unknown, name);
         if (unknown) {
             json data{{"name", name}};
-            if (auto close = m_registry.similar(name); !close.empty())
+            if (auto close = m_catalog.similar(name); !close.empty())
                 data["did_you_mean"] = close;
-            return reply(200, error_body(id, kInvalidParams, "Unknown tool: " + name, std::move(data)));
+            return reply(200, error_body(id, kInvalidParams, m_catalog.unknown_command(name), std::move(data)));
         }
         return result_reply(id, std::move(result));
     }
     return reply(200, error_body(id, kMethodNotFound, "Method not found: " + method));
 }
 
-PostReply McpProtocol::handle_modern(const json& id, const std::string& method, const json& params, const std::string& version,
-                                     const PostRequest& request)
+PostReply McpProtocol::handle_modern(const json& message, const std::string& version, const PostRequest& request)
 {
+    const json&       id     = message["id"];
+    const std::string method = message["method"].get<std::string>();
+    const json&       params = message["params"];
     if (version != kModernVersion)
         return reply(400, error_body(id, kUnsupportedProto, "Unsupported protocol version",
                                      {{"supported", supported_versions()}, {"requested", version}}));
@@ -557,12 +400,13 @@ PostReply McpProtocol::handle_modern(const json& id, const std::string& method, 
     if (method == "tools/call") {
         bool        unknown = false;
         std::string name;
-        json        result = call_tool(params, unknown, name);
+        // This era has no handshake that names the client.
+        json        result = call_tool(message, std::string(), unknown, name);
         if (unknown) {
             json data{{"name", name}};
-            if (auto close = m_registry.similar(name); !close.empty())
+            if (auto close = m_catalog.similar(name); !close.empty())
                 data["did_you_mean"] = close;
-            return reply(200, error_body(id, kInvalidParams, "Unknown tool: " + name, std::move(data)));
+            return reply(200, error_body(id, kInvalidParams, m_catalog.unknown_command(name), std::move(data)));
         }
         return result_reply(id, complete(std::move(result)));
     }

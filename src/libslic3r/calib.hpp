@@ -42,6 +42,8 @@ enum class CalibState { Start = 0, Preset, Calibration, CoarseSave, FineCalibrat
 struct Calib_Params
 {
     Calib_Params() : mode(CalibMode::Calib_None){};
+    // 0-based filament the test prints with, and the extruder printing it.
+    int filament_id = 0;
     int extruder_id = 0;
     double    start = 0.0, end = 1.0, step = 0.1;
     bool      print_numbers = false;
@@ -76,6 +78,12 @@ bool has_junction_deviation(const DynamicPrintConfig& printer);
 // frequencies and damping. The pressure advance ones are the Bowden extruder's when `bowden`; cornering's
 // are junction deviation or jerk values, as the printer corners.
 Calib_Params calib_default_params(CalibMode mode, const DynamicPrintConfig& printer, bool bowden = false);
+
+// A temperature tower's start and end, as its dialog takes them when a field loses focus: brought into
+// the range a tower is made for, then rounded down to the tower's blocks.
+inline constexpr double kCalibTempMin = 155., kCalibTempMax = 500., kCalibTempBlock = 5.;
+double clamp_calib_temp(double temperature);
+double round_calib_temp(double temperature);
 
 // The first rule of its dialog that `params` breaks for its mode on `printer`, in the order the dialog
 // checks them. Each dialog shows its own message for the error.
@@ -251,7 +259,7 @@ struct DrawBoxOptArgs
     double height;
     double line_width;
     double speed;
-    double e_per_mm{0.}; // 0: extrude with the first filament's settings
+    double e_per_mm{0.}; // 0: extrude with the test filament's settings
 };
 class CalibPressureAdvance
 {
@@ -304,6 +312,9 @@ protected:
 
     Vec3d m_last_pos;
     DynamicPrintConfig m_config;
+    // Filament the test prints with and its extruder, 0 based.
+    int m_filament_idx{0};
+    int m_extruder_idx{0};
 
     const double m_encroachment{1. / 3.};
     DrawDigitMode                m_draw_digit_mode{DrawDigitMode::Left_To_Right};

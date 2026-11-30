@@ -11,8 +11,9 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "mcp_test_utils.hpp"
 #include "libslic3r/Utils.hpp"
-#include "slic3r/GUI/Mcp/McpTypes.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 #include "slic3r/GUI/Mcp/ModalTracker.hpp"
 #include "slic3r/GUI/Mcp/UiRefs.hpp"
 #include "slic3r/GUI/Mcp/WebPages.hpp"
@@ -45,8 +46,10 @@
 #include <utility>
 #include <vector>
 
+using Slic3r::GUI::Mcp::Test::FailingLabel;
 using json = nlohmann::json;
 using namespace Slic3r;
+using namespace Slic3r::GUI;
 using namespace Slic3r::GUI::Mcp;
 
 namespace {
@@ -219,7 +222,7 @@ TEST_CASE("Ctrl in a chord is the platform's command key on a page", "[Mcp]")
 {
     const json mods = web_key("Ctrl+S")["mods"];
 #ifdef __APPLE__
-    // Command on macOS, as ui_key's Ctrl is for widgets; RawCtrl is the Control key.
+    // Command on macOS, as keyboard_press's Ctrl is for widgets; RawCtrl is the Control key.
     CHECK(mods["meta"] == true);
     CHECK(mods["ctrl"] == false);
     const json raw = web_key("RawCtrl+S")["mods"];
@@ -358,18 +361,6 @@ TEST_CASE("a dialog with a web view is described as a web dialog", "[Mcp]")
     }
 }
 
-namespace {
-
-// A label that can't be read, as a widget in a bad state might fail.
-class FailingLabel final : public wxStaticText
-{
-public:
-    explicit FailingLabel(wxWindow* parent) : wxStaticText(parent, wxID_ANY, "label") {}
-    wxString GetLabel() const override { throw std::runtime_error("unreadable"); }
-};
-
-} // namespace
-
 TEST_CASE("a web dialog that can't be described is still listed as a web dialog", "[Mcp]")
 {
     if (!have_display())
@@ -502,18 +493,38 @@ TEST_CASE("a press is released only once its down came back, and a confirmed rel
     CHECK(kept[0].id == other);
 }
 
-TEST_CASE("a script's presses are told from a client's for the cleanup when either ends", "[Mcp]")
+TEST_CASE("a press dropped before its down was sent leaves no record and no later effect", "[Mcp]")
 {
+    // A down refused at its send because its run's or plugin's scope ended goes off the record unsent.
     WebPresses       presses;
     const PressAgent a{1, "d", ""}, b{2, "d", ""};
-    const auto       client = presses.hold(a, "");
-    const auto       script = presses.hold(b, "job-7");
+    const auto       refused   = presses.hold(a, "plugin:p");
+    const auto       neighbour = presses.hold(b, "plugin:p");
+    presses.drop(refused);
+    presses.sent(refused); // the gesture's own clean-up after the refusal
+    presses.sent(neighbour);
+    const std::string owner = "plugin:p";
+    const auto        owned = presses.owned(&owner);
+    REQUIRE(owned.size() == 1);
+    CHECK(owned[0].id == neighbour);
+    CHECK(presses.of(a).empty());
+    const auto releasable = presses.releasable(std::nullopt);
+    REQUIRE(releasable.size() == 1);
+    CHECK(releasable[0].id == neighbour);
+}
+
+TEST_CASE("a run's presses are told from a client's for the cleanup when either ends", "[Mcp]")
+{
+    WebPresses presses;
+    const PressAgent a{1, "d", ""}, b{2, "d", ""};
+    const auto client    = presses.hold(a, "");
+    const auto run_press = presses.hold(b, "job-7");
     presses.sent(client);
-    presses.sent(script);
+    presses.sent(run_press);
     const std::string job = "job-7", none;
-    const auto        by_script = presses.owned(&job);
-    REQUIRE(by_script.size() == 1);
-    CHECK(by_script[0].id == script);
+    const auto by_run     = presses.owned(&job);
+    REQUIRE(by_run.size() == 1);
+    CHECK(by_run[0].id == run_press);
     const auto by_client = presses.owned(&none);
     REQUIRE(by_client.size() == 1);
     CHECK(by_client[0].id == client);

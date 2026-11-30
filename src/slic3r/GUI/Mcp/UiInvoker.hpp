@@ -1,6 +1,6 @@
 #pragma once
 
-#include "McpTypes.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -29,8 +29,19 @@ struct GuardState
     bool           closing   = false; // the app is shutting down
     bool           suspended = false; // the main frame is being recreated (language change)
     bool           modal     = false; // a modal dialog or an ImGui modal popup is open
-    nlohmann::json dialogs   = nlohmann::json::array();
+    nlohmann::json dialogs   = nlohmann::json::array(); // the open dialogs where the guards describe them; replies read open_dialogs()
     std::uint64_t  top_dialog = 0;    // the topmost modal dialog's serial (ModalTracker::serial()), 0 for none
+    // The topmost dialog was ended by its button (an auto-answer rule's press) and its modal loop is returning: it is
+    // still on top until ShowModal() returns, but holds no call.
+    bool           top_closing = false;
+};
+
+// What UiInvoker::run() throws when the UI thread never ran its closure: the UI thread did not pick it up in time,
+// or the UI was being rebuilt. Its message tells the caller that retrying is safe, which holds for the call only
+// until a step of the call has run.
+struct UiCallNotRun : ToolFailure
+{
+    using ToolFailure::ToolFailure;
 };
 
 // Runs closures on the UI thread for tool handlers, which run on other threads. A closure re-checks
@@ -55,7 +66,8 @@ public:
     // Runs `fn` on the UI thread under `guard` and returns its value. Throws ToolFailure when a
     // guard refuses, when the UI thread does not pick the closure up within `queue_timeout`
     // (the closure is then abandoned and never runs; the failure names the native dialog holding
-    // the UI thread, if that is why), or on shutdown. `tool` names the caller in busy messages.
+    // the UI thread, if that is why), or on shutdown. That failure, and the one for a closure that
+    // reaches a UI being rebuilt, is a UiCallNotRun. `tool` names the caller in busy messages.
     nlohmann::json run(GuardClass guard, const std::string& tool, const std::function<nlohmann::json()>& fn,
                        std::chrono::milliseconds queue_timeout = std::chrono::seconds(10));
 

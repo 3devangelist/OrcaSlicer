@@ -15,7 +15,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "mcp_test_utils.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/GCode/GCodeStatistics.hpp"
@@ -23,6 +25,8 @@
 #include "libslic3r/TriangleMesh.hpp"
 #include "libvgcode/include/Types.hpp"
 #include "slic3r/GUI/3DScene.hpp"
+#include "slic3r/GUI/CommandCatalog.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 #include "slic3r/GUI/GLToolbar.hpp"
 #include "slic3r/GUI/IMSlider.hpp"
 #include "slic3r/GUI/ImGuiWrapper.hpp"
@@ -30,13 +34,14 @@
 #include "slic3r/GUI/MeshUtils.hpp"
 #include "slic3r/GUI/Mcp/CanvasTarget.hpp"
 #include "slic3r/GUI/Mcp/JobRegistry.hpp"
+#include "slic3r/GUI/Mcp/McpArguments.hpp"
 #include "slic3r/GUI/Mcp/McpCore.hpp"
 #include "slic3r/GUI/Mcp/McpJournal.hpp"
-#include "slic3r/GUI/Mcp/McpScript.hpp"
-#include "slic3r/GUI/Mcp/McpService.hpp"
-#include "slic3r/GUI/Mcp/McpServicePtr.hpp"
+#include "slic3r/GUI/Mcp/McpPaths.hpp"
+#include "slic3r/GUI/Mcp/McpProtocol.hpp"
+#include "slic3r/GUI/Mcp/McpReplay.hpp"
 #include "slic3r/GUI/Mcp/McpTools.hpp"
-#include "slic3r/GUI/Mcp/McpTypes.hpp"
+#include "slic3r/GUI/Mcp/WindowNames.hpp"
 #include "slic3r/GUI/Mcp/ModalTracker.hpp"
 #include "slic3r/GUI/Mcp/UiInspector.hpp"
 #include "slic3r/GUI/Mcp/UiInvoker.hpp"
@@ -47,7 +52,11 @@
 #include "slic3r/GUI/SyntheticInput.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
+#include "test_utils.hpp"
 
+#include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <imgui/imgui.h>
 #include <imgui/imgui_internal.h>
 #include <nlohmann/json.hpp>
@@ -62,8 +71,10 @@
 #include <wx/dataview.h>
 #include <wx/defs.h>
 #include <wx/dialog.h>
+#include <wx/dirdlg.h>
 #include <wx/event.h>
 #include <wx/evtloop.h>
+#include <wx/filedlg.h>
 #include <wx/frame.h>
 #include <wx/gauge.h>
 #include <wx/gdicmn.h>
@@ -84,6 +95,7 @@
 #include <wx/spinctrl.h>
 #include <wx/statbox.h>
 #include <wx/stattext.h>
+#include <wx/string.h>
 #include <wx/textctrl.h>
 #include <wx/tglbtn.h>
 #include <wx/utils.h>
@@ -108,6 +120,7 @@
 #include <utility>
 #include <vector>
 
+using Slic3r::GUI::Mcp::Test::FailingLabel;
 using namespace Slic3r;
 using namespace Slic3r::GUI;
 using namespace Slic3r::GUI::Mcp;
@@ -253,7 +266,7 @@ TEST_CASE("a toolbar item reads the enabled state its callback gives now, not th
     toolbar.update_items_state(); // the last idle event, before the selection
     REQUIRE(toolbar.get_item("layersediting")->is_disabled());
 
-    can_edit     = true; // `select` picked an object
+    can_edit     = true; // `object_select` picked an object
     bool changed = false;
     CHECK_FALSE(toolbar_items(toolbar, &changed).front()->is_disabled());
     CHECK(changed);
@@ -273,8 +286,14 @@ TEST_CASE("an auto-answer rule presses a wx dialog's button, and answers a nativ
     wxInitializer init;
     REQUIRE(init.IsOk());
     {
-        ModalTracker tracker;
-        tracker.push_rules({make_rule("unsaved", "Transfer"), make_rule("discard", "no")});
+        ModalTracker              tracker;
+        const int                 layer = tracker.push_rules({make_rule("unsaved", "Transfer"), make_rule("discard", "no")});
+        std::vector<std::string>  answers; // what the tracker reports of each answer, for the Agent Activity pane
+        tracker.set_on_answered([&answers](int layer, const std::string& title, const std::string&, const std::string& pattern,
+                                           const std::string& button) {
+            answers.push_back(std::to_string(layer) + " " + title + " / " + pattern + " / " + button);
+        });
+        const std::string in_layer = std::to_string(layer) + " ";
 
         // The button's handler does the dialog's work, which ShowModal() returning its id would skip.
         wxDialog dialog(nullptr, wxID_ANY, "Unsaved changes");
@@ -289,8 +308,9 @@ TEST_CASE("an auto-answer rule presses a wx dialog's button, and answers a nativ
         wxModalDialogHook::CallExit(&dialog);
         CHECK(tracker.top() == nullptr);
         CHECK(tracker.rules_json()[0]["uses"] == 1);
+        CHECK(answers == std::vector<std::string>{in_layer + "Unsaved changes / unsaved / Transfer"});
 
-        // A modal opened above it before its loop ran leaves it to dialog_respond.
+        // A modal opened above it before its loop ran leaves it to dialog_answer.
         wxDialog above(nullptr, wxID_ANY, "Other");
         CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
         CHECK(wxModalDialogHook::CallEnter(&above) == wxID_NONE);
@@ -303,6 +323,322 @@ TEST_CASE("an auto-answer rule presses a wx dialog's button, and answers a nativ
         wxMessageDialog native(nullptr, "Discard the changes?", "Changes", wxYES_NO);
         CHECK(wxModalDialogHook::CallEnter(&native) == wxID_NO);
         CHECK(tracker.top() == nullptr);
+        CHECK(answers.size() == 2); // the press a modal above held back is no answer
+        CHECK(answers.back() == in_layer + "Changes / discard / no");
+    }
+}
+
+namespace {
+
+// What ShowModal() returns for a file picker a path rule can serve: OK where GetPath() then reads the rule's path,
+// which on GTK takes a wxWidgets that returns a hook's answer from GetPath() (wxHAS_GTK_FILEDLG_HOOK_ANSWER, Orca's),
+// and cancel on a GTK without one. The answer is read through ShowModal(), as the app's pickers are, since that is
+// where wxGTK records that a hook answered.
+#if defined(__WXGTK__) && !defined(wxHAS_GTK_FILEDLG_HOOK_ANSWER)
+constexpr int kFilePathAnswer = wxID_CANCEL;
+#else
+constexpr int kFilePathAnswer = wxID_OK;
+#endif
+
+void write_file(const std::string& path) { boost::nowide::ofstream(path.c_str()) << "<svg/>"; }
+
+} // namespace
+
+TEST_CASE("a rule with a path answers a file picker with it, unseen", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ScopedTemporaryDir dir("orca-mcp-picker");
+        const std::string  a_svg = path_to_utf8(dir.path() / "a.svg");
+        write_file(a_svg);
+        ModalTracker tracker;
+        tracker.push_rules({make_rule("Import SVG", "ok", a_svg)});
+
+        wxFileDialog dlg(nullptr, "Import SVG", "", "", "SVG files (*.svg)|*.svg", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        CHECK(dlg.ShowModal() == kFilePathAnswer);
+        if (kFilePathAnswer == wxID_OK)
+            CHECK(dlg.GetPath() == wxString::FromUTF8(a_svg));
+        CHECK(tracker.top() == nullptr);
+        CHECK(tracker.rules_json()[0]["uses"] == 1);
+        CHECK(tracker.rules_json()[0]["path"] == a_svg);
+    }
+}
+
+TEST_CASE("a save picker takes a new file, and an existing one only with overwrite", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ScopedTemporaryDir dir("orca-mcp-picker");
+        const std::string  out = path_to_utf8(dir.path() / "out.3mf");
+        ModalTracker       tracker;
+        // The answer, and the path an OK returns.
+        const auto save = [&](bool overwrite) {
+            const int    layer = tracker.push_rules({make_rule("Save project", "ok", out, overwrite)});
+            wxFileDialog dlg(nullptr, "Save project", "", "", "3MF files (*.3mf)|*.3mf", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+            const int    answer = dlg.ShowModal();
+            const wxString path = answer == wxID_OK ? dlg.GetPath() : wxString();
+            tracker.pop_rules(layer);
+            return std::make_pair(answer, path);
+        };
+
+        // A file that doesn't exist yet.
+        const auto fresh = save(false);
+        CHECK(fresh.first == kFilePathAnswer);
+        if (kFilePathAnswer == wxID_OK)
+            CHECK(fresh.second == wxString::FromUTF8(out));
+
+        // Once it exists, only a rule with overwrite replaces it.
+        write_file(out);
+        CHECK(save(false).first == wxID_CANCEL);
+        const auto replaced = save(true);
+        CHECK(replaced.first == kFilePathAnswer);
+        if (kFilePathAnswer == wxID_OK)
+            CHECK(replaced.second == wxString::FromUTF8(out));
+        CHECK(tracker.top() == nullptr);
+    }
+}
+
+TEST_CASE("a folder picker takes an existing folder", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ScopedTemporaryDir dir("orca-mcp-picker");
+        const std::string  folder = path_to_utf8(dir.path());
+        ModalTracker       tracker;
+        tracker.push_rules({make_rule("Choose a folder", "ok", folder)});
+
+        wxDirDialog dlg(nullptr, "Choose a folder", "", wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+        CHECK(dlg.ShowModal() == wxID_OK);
+        CHECK(dlg.GetPath() == wxString::FromUTF8(folder));
+        CHECK(tracker.top() == nullptr);
+        CHECK(tracker.rules_json()[0]["uses"] == 1);
+    }
+}
+
+TEST_CASE("a picker the path can't serve is cancelled unseen", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ScopedTemporaryDir dir("orca-mcp-picker");
+        const std::string  a_svg   = path_to_utf8(dir.path() / "a.svg");
+        const std::string  missing = path_to_utf8(dir.path() / "missing.svg");
+        write_file(a_svg);
+        ModalTracker tracker;
+        tracker.push_rules({make_rule("Open missing", "ok", missing), make_rule("Choose a folder", "ok", a_svg),
+                            make_rule("Open several", "ok", a_svg), make_rule("Choose folders", "ok", path_to_utf8(dir.path()))});
+
+        // An open picker needs an existing file.
+        wxFileDialog open_missing(nullptr, "Open missing", "", "", "SVG files (*.svg)|*.svg", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        CHECK(wxModalDialogHook::CallEnter(&open_missing) == wxID_CANCEL);
+        // A folder picker needs a folder.
+        wxDirDialog folder(nullptr, "Choose a folder");
+        CHECK(wxModalDialogHook::CallEnter(&folder) == wxID_CANCEL);
+        // A multi-select picker reads its own list of paths, not the one a rule sets.
+        wxFileDialog several(nullptr, "Open several", "", "", "SVG files (*.svg)|*.svg", wxFD_OPEN | wxFD_MULTIPLE);
+        CHECK(wxModalDialogHook::CallEnter(&several) == wxID_CANCEL);
+        wxDirDialog folders(nullptr, "Choose folders", "", wxDD_DEFAULT_STYLE | wxDD_MULTIPLE);
+        CHECK(wxModalDialogHook::CallEnter(&folders) == wxID_CANCEL);
+        // None of them showed.
+        CHECK(tracker.top() == nullptr);
+    }
+}
+
+TEST_CASE("a rule with a path answers pickers only", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ScopedTemporaryDir dir("orca-mcp-picker");
+        const std::string  a_svg = path_to_utf8(dir.path() / "a.svg");
+        write_file(a_svg);
+        ModalTracker tracker;
+        tracker.push_rules({make_rule(".*", "ok", a_svg)});
+
+        // A wx dialog that matches opens, and its OK is not pressed.
+        wxDialog dialog(nullptr, wxID_ANY, "Import SVG");
+        int      presses = 0;
+        auto*    ok      = new wxButton(&dialog, wxID_OK, "OK");
+        ok->Bind(wxEVT_BUTTON, [&presses](wxCommandEvent&) { ++presses; });
+        CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
+        wxTheApp->ProcessPendingEvents();
+        CHECK(presses == 0);
+        wxModalDialogHook::CallExit(&dialog);
+
+        // A message box that matches shows for the person.
+        wxMessageDialog box(nullptr, "Import the file?", "Import SVG", wxOK | wxCANCEL);
+        CHECK(wxModalDialogHook::CallEnter(&box) == wxID_NONE);
+        wxModalDialogHook::CallExit(&box);
+        CHECK(tracker.rules_json()[0]["uses"] == 0);
+    }
+}
+
+TEST_CASE("a rule without a path still answers a picker only with cancel", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ModalTracker tracker;
+        const int    layer = tracker.push_rules({make_rule("Import SVG", "ok")});
+
+        // OK without a path would return no file, so the picker shows for the person.
+        wxFileDialog dlg(nullptr, "Import SVG", "", "", "SVG files (*.svg)|*.svg", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        CHECK(wxModalDialogHook::CallEnter(&dlg) == wxID_NONE);
+        CHECK(tracker.top() == &dlg);
+        wxModalDialogHook::CallExit(&dlg);
+        tracker.pop_rules(layer);
+
+        tracker.push_rules({make_rule("Import SVG", "cancel")});
+        CHECK(wxModalDialogHook::CallEnter(&dlg) == wxID_CANCEL);
+        CHECK(tracker.top() == nullptr);
+    }
+}
+
+TEST_CASE("a rule's path must be absolute and comes with ok", "[Mcp]")
+{
+    const std::string abs = path_to_utf8(boost::filesystem::temp_directory_path() / "a.svg");
+    CHECK_THROWS_AS(make_rule("x", "ok", "rel/a.svg"), ToolFailure);
+    CHECK_THROWS_AS(make_rule("x", "cancel", abs), ToolFailure);
+    CHECK_NOTHROW(make_rule("x", "OK", abs));
+    CHECK(make_rule("x", "ok", abs, true).overwrite);
+}
+
+TEST_CASE("a paused rule layer answers nothing until resumed", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ModalTracker tracker;
+        const int    layer = tracker.push_rules({make_rule("unsaved", "Transfer")});
+        tracker.set_paused(layer, true);
+
+        wxDialog dialog(nullptr, wxID_ANY, "Unsaved changes");
+        int      transfers = 0;
+        auto*    transfer  = new wxButton(&dialog, wxID_ANY, "Transfer");
+        transfer->Bind(wxEVT_BUTTON, [&transfers](wxCommandEvent&) { ++transfers; });
+        CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
+        wxTheApp->ProcessPendingEvents();
+        CHECK(transfers == 0);
+        CHECK(tracker.top() == &dialog); // it stays open for the person
+        wxModalDialogHook::CallExit(&dialog);
+        CHECK(tracker.rules_json()[0]["uses"] == 0);
+        CHECK(tracker.rules_json()[0].value("paused", false));
+        CHECK_FALSE(tracker.rule_in_force(layer, "unsaved", "Transfer"));
+
+        tracker.set_paused(layer, false);
+        CHECK(tracker.rule_in_force(layer, "unsaved", "Transfer"));
+        CHECK_FALSE(tracker.rules_json()[0].value("paused", false));
+        CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
+        wxTheApp->ProcessPendingEvents();
+        CHECK(transfers == 1);
+        wxModalDialogHook::CallExit(&dialog);
+        CHECK(tracker.rules_json()[0]["uses"] == 1);
+    }
+}
+
+TEST_CASE("an answer queued for a dialog is dropped when its rule is paused before it runs", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        ModalTracker tracker;
+        const int    layer = tracker.push_rules({make_rule("unsaved", "Transfer")});
+
+        wxDialog dialog(nullptr, wxID_ANY, "Unsaved changes");
+        int      transfers = 0;
+        auto*    transfer  = new wxButton(&dialog, wxID_ANY, "Transfer");
+        transfer->Bind(wxEVT_BUTTON, [&transfers](wxCommandEvent&) { ++transfers; });
+        // The press is queued for the dialog's modal loop; a Run Script work ends and pauses its rules before it runs.
+        CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
+        tracker.set_paused(layer, true);
+        wxTheApp->ProcessPendingEvents();
+        CHECK(transfers == 0);
+        CHECK(tracker.top() == &dialog);
+        wxModalDialogHook::CallExit(&dialog);
+        CHECK(tracker.rules_json()[0]["uses"] == 0);
+    }
+}
+
+TEST_CASE("a rule layer pushed paused answers nothing from the start", "[Mcp]")
+{
+#if defined(__linux__)
+    if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
+        SKIP("This test needs a display (for example, xvfb-run).");
+#endif
+    if (wxTheApp == nullptr)
+        wxApp::SetInstance(new wxApp);
+    wxInitializer init;
+    REQUIRE(init.IsOk());
+    {
+        // A Run Script session's thread registers a rule between works: the layer is paused as it is created, so it is
+        // never in force before the session's next work resumes it.
+        ModalTracker tracker;
+        const int    layer = tracker.push_rules({make_rule("unsaved", "Transfer")}, true);
+        CHECK(tracker.rules_json()[0].value("paused", false));
+        CHECK_FALSE(tracker.rule_in_force(layer, "unsaved", "Transfer"));
+
+        wxDialog dialog(nullptr, wxID_ANY, "Unsaved changes");
+        int      transfers = 0;
+        auto*    transfer  = new wxButton(&dialog, wxID_ANY, "Transfer");
+        transfer->Bind(wxEVT_BUTTON, [&transfers](wxCommandEvent&) { ++transfers; });
+        CHECK(wxModalDialogHook::CallEnter(&dialog) == wxID_NONE);
+        wxTheApp->ProcessPendingEvents();
+        CHECK(transfers == 0);
+        wxModalDialogHook::CallExit(&dialog);
+
+        tracker.set_paused(layer, false);
+        CHECK(tracker.rule_in_force(layer, "unsaved", "Transfer"));
     }
 }
 
@@ -541,7 +877,7 @@ TEST_CASE("preview layers count from 1, with each height above the layer below",
     }
 }
 
-TEST_CASE("a preview object carries its list_objects index only when its name is unique", "[Mcp]")
+TEST_CASE("a preview object carries its object_list index only when its name is unique", "[Mcp]")
 {
     using Catch::Matchers::WithinAbs;
     GCodeProcessorResult result;
@@ -581,7 +917,7 @@ TEST_CASE("a preview object carries its list_objects index only when its name is
         CHECK_FALSE(object.contains("object"));
 }
 
-TEST_CASE("set_view's legend keys name one feature type or option each, as get_preview lists them", "[Mcp]")
+TEST_CASE("view_set's legend keys name one feature type or option each, as plate_slice_stats lists them", "[Mcp]")
 {
     // A feature type goes by the English name of its ;FEATURE: tag, which names no other role.
     std::set<std::string> features;
@@ -623,7 +959,7 @@ TEST_CASE("a height picks the first layer whose top is at or above it, as the sl
     // Between two tops: the layer that covers that height.
     CHECK(layers.get_tick_from_value(0.45, true) == 2);
     CHECK(layers.get_tick_from_value(0.8, true) == 3);
-    // Above the top layer: no layer, which set_view refuses.
+    // Above the top layer: no layer, which view_set refuses.
     CHECK(layers.get_tick_from_value(0.81, true) == -1);
 }
 
@@ -747,38 +1083,38 @@ TEST_CASE("a menu listing names disabled and checked items apart from the item p
     CHECK(menu_listing(plain) == nlohmann::json({{"items", {"Delete"}}}));
 }
 
-TEST_CASE("a click that only listed a menu is dropped from the script when the next call picks an item of it", "[Mcp]")
+TEST_CASE("a click that only listed a menu is dropped from the replay when the next call picks an item of it", "[Mcp]")
 {
     const nlohmann::json click{{"action", "click"}, {"button", "right"}, {"at", {{"object", 0}, {"spot", "top"}}}};
     nlohmann::json       pick = click;
     pick["popup_item"]        = "Add Modifier>Cylinder";
     const ToolResult listed   = ToolResult::ok({{"popup_menu", {{"items", {"Add Modifier>Cylinder"}}}}});
     const ToolResult ran      = ToolResult::ok({{"ran", "Add Modifier>Cylinder"}});
-    auto steps = [](Journal& journal) { return journal.to_script("t")["steps"]; };
+    auto steps = [](Journal& journal) { return journal.to_replay("t")["steps"]; };
 
     Journal journal;
-    journal.end(journal.begin("ui_mouse", click), listed);
-    journal.end(journal.begin("ui_mouse", pick), ran);
+    journal.end(journal.begin("mouse_gesture", click), listed);
+    journal.end(journal.begin("mouse_gesture", pick), ran);
     REQUIRE(steps(journal).size() == 1);
     CHECK(steps(journal)[0]["args"] == pick);
 
     // A failed pick in between does not count; the listing click then stays, as it changed the selection.
     Journal kept;
-    kept.end(kept.begin("ui_mouse", click), listed);
-    kept.end(kept.begin("ui_mouse", pick), ToolResult::error("The menu has no item"));
+    kept.end(kept.begin("mouse_gesture", click), listed);
+    kept.end(kept.begin("mouse_gesture", pick), ToolResult::error("The menu has no item"));
     CHECK(steps(kept).size() == 1);
     CHECK(steps(kept)[0]["args"] == click);
     // Nor does a pick after another call, or one on another target.
     Journal other;
-    other.end(other.begin("ui_mouse", click), listed);
-    other.end(other.begin("select", {{"objects", {0}}}), ToolResult::ok());
-    other.end(other.begin("ui_mouse", pick), ran);
+    other.end(other.begin("mouse_gesture", click), listed);
+    other.end(other.begin("object_select", {{"objects", {0}}}), ToolResult::ok());
+    other.end(other.begin("mouse_gesture", pick), ran);
     CHECK(steps(other).size() == 3);
     nlohmann::json elsewhere = pick;
     elsewhere["at"]["spot"]  = "front";
     Journal moved;
-    moved.end(moved.begin("ui_mouse", click), listed);
-    moved.end(moved.begin("ui_mouse", elsewhere), ran);
+    moved.end(moved.begin("mouse_gesture", click), listed);
+    moved.end(moved.begin("mouse_gesture", elsewhere), ran);
     CHECK(steps(moved).size() == 2);
 }
 
@@ -790,18 +1126,19 @@ TEST_CASE("the UI activity hook brackets each closure that runs, not one its gua
     UiInvoker invoker(
         dispatcher, [&] { GuardState g; g.modal = modal; return g; }, {}, {},
         [&seen](const std::string& tool, bool running) { seen.emplace_back(tool, running); });
-    invoker.run(GuardClass::Mutate, "ui_click", [&] {
-        invoker.run(GuardClass::Inspect, "get_state", [] { return nlohmann::json(); });
+    invoker.run(GuardClass::Mutate, "widget_click", [&] {
+        invoker.run(GuardClass::Inspect, "app_state", [] { return nlohmann::json(); });
         return nlohmann::json();
     });
-    CHECK(seen == std::vector<std::pair<std::string, bool>>{{"ui_click", true}, {"get_state", true}, {"get_state", false}, {"ui_click", false}});
+    CHECK(seen ==
+          std::vector<std::pair<std::string, bool>>{{"widget_click", true}, {"app_state", true}, {"app_state", false}, {"widget_click", false}});
     seen.clear();
     // A closure that throws still ends; one refused before it runs never starts.
-    CHECK_THROWS_AS(invoker.run(GuardClass::Mutate, "ui_key", []() -> nlohmann::json { throw ToolFailure("no"); }), ToolFailure);
-    CHECK(seen == std::vector<std::pair<std::string, bool>>{{"ui_key", true}, {"ui_key", false}});
+    CHECK_THROWS_AS(invoker.run(GuardClass::Mutate, "keyboard_press", []() -> nlohmann::json { throw ToolFailure("no"); }), ToolFailure);
+    CHECK(seen == std::vector<std::pair<std::string, bool>>{{"keyboard_press", true}, {"keyboard_press", false}});
     seen.clear();
     modal = true;
-    CHECK_THROWS_AS(invoker.run(GuardClass::Mutate, "select", [] { return nlohmann::json(); }), ToolFailure);
+    CHECK_THROWS_AS(invoker.run(GuardClass::Mutate, "object_select", [] { return nlohmann::json(); }), ToolFailure);
     CHECK(seen.empty());
 }
 
@@ -816,8 +1153,8 @@ TEST_CASE("a menu opened while a call acts on the UI is listed, run by its path 
     wxInitializer init;
     REQUIRE(init.IsOk());
     {
-        McpServicePtr service(new McpService());
-        UiInspector   inspector(*service);
+        ModalTracker modals;
+        UiInspector  inspector(modals, [] { return uint64_t(1); });
         inspector.capture_menus(true);
 
         // A menu as MenuFactory builds one: handlers on the menu, item states from wxEVT_UPDATE_UI
@@ -848,7 +1185,7 @@ TEST_CASE("a menu opened while a call acts on the UI is listed, run by its path 
         // A person's menu, with no call acting on the UI, is shown, not taken.
         CHECK_FALSE(inspector.on_menu(menu, frame));
 
-        inspector.ui_activity("ui_click", true);
+        inspector.ui_activity("widget_click", true);
         int token = inspector.arm_menu("");
         CHECK(popup_menu(frame, menu));
         nlohmann::json out = inspector.disarm_menu(token);
@@ -885,15 +1222,15 @@ TEST_CASE("a menu opened while a call acts on the UI is listed, run by its path 
         CHECK(popup_menu(frame, menu));
         CHECK(inspector.disarm_menu(token)["menus_closed"] == 1);
         CHECK(inspector.closed_menus().size() == 1);
-        inspector.ui_activity("ui_click", false);
+        inspector.ui_activity("widget_click", false);
 
         // A menu from a call that armed nothing is closed unseen, until the first idle after the call.
-        inspector.ui_activity("cad_call", true);
-        inspector.ui_activity("cad_call", false);
+        inspector.ui_activity("solid_extrude", true);
+        inspector.ui_activity("solid_extrude", false);
         CHECK(popup_menu(frame, menu));
         const nlohmann::json closed = inspector.closed_menus();
         REQUIRE(closed.size() == 2);
-        CHECK(closed[1]["tool"] == "cad_call");
+        CHECK(closed[1]["tool"] == "solid_extrude");
         CHECK(closed[1]["items"].size() == 7);
         wxTheApp->ProcessPendingEvents();
         wxIdleEvent idle;
@@ -901,25 +1238,25 @@ TEST_CASE("a menu opened while a call acts on the UI is listed, run by its path 
         CHECK_FALSE(inspector.on_menu(menu, frame));
 
         // Past a second a person's menu shows even when no idle came, as while events keep queuing.
-        inspector.ui_activity("cad_call", true);
-        inspector.ui_activity("cad_call", false);
+        inspector.ui_activity("solid_extrude", true);
+        inspector.ui_activity("solid_extrude", false);
         wxMilliSleep(1100);
         CHECK_FALSE(inspector.on_menu(menu, frame));
 
         // Only menus of the event loop the call ran in are taken: a person's right click in a dialog's
         // loop shows its menu.
-        inspector.ui_activity("ui_click", true);
+        inspector.ui_activity("widget_click", true);
         {
             wxEventLoop          dialog_loop;
             wxEventLoopActivator inside(&dialog_loop);
             CHECK_FALSE(inspector.on_menu(menu, frame));
         }
         CHECK(inspector.on_menu(menu, frame));
-        // get_state keeps the last three.
+        // app_state keeps the last three.
         CHECK(inspector.on_menu(menu, frame));
         CHECK(inspector.closed_menus().size() == 3);
-        CHECK(inspector.closed_menus()[2]["tool"] == "ui_click");
-        inspector.ui_activity("ui_click", false);
+        CHECK(inspector.closed_menus()[2]["tool"] == "widget_click");
+        inspector.ui_activity("widget_click", false);
         inspector.capture_menus(false);
     }
 }
@@ -1746,7 +2083,7 @@ TEST_CASE("a rule answers a message box only with a button the box has", "[Mcp]"
     }
 }
 
-TEST_CASE("a long label is cut where a character starts, and a toggle's tooltip name stays whole", "[Mcp]")
+TEST_CASE("a long label is given whole, as widget_list lists it and the dialog's message names it", "[Mcp]")
 {
 #if defined(__linux__)
     if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
@@ -1755,36 +2092,25 @@ TEST_CASE("a long label is cut where a character starts, and a toggle's tooltip 
     GuiApp app;
     REQUIRE(app.init.IsOk());
     {
+        // A tooltip of 124 bytes of 4-byte characters, and a folder's path of 200 bytes, as a downloads row shows one:
+        // an agent compares what it reads with what it set, so neither is shortened.
         std::string tip;
         for (int i = 0; i < 31; ++i)
             tip += "\xF0\x9F\x98\x80";
-        wxDialog dialog(nullptr, wxID_ANY, "Overlay");
-        auto*    toggle = new wxBitmapToggleButton(&dialog, wxID_ANY, wxBitmap(16, 16));
+        const std::string path = "/" + std::string(199, 'd');
+        wxDialog          dialog(nullptr, wxID_ANY, "Overlay");
+        auto*             toggle = new wxBitmapToggleButton(&dialog, wxID_ANY, wxBitmap(16, 16));
         toggle->SetToolTip(wxString::FromUTF8(tip));
-        // ui_snapshot's label is cut at 120 bytes, where a character starts.
-        const std::string label = label_of(toggle);
-        CHECK(label.size() < tip.size());
-        CHECK(label.substr(label.size() - 3) == "...");
-        CHECK((label.size() - 3) % 4 == 0);
-        CHECK_NOTHROW(nlohmann::json(label).dump());
+        auto* folder = new wxStaticText(&dialog, wxID_ANY, wxString::FromUTF8(path));
+        CHECK(label_of(toggle) == tip);
+        CHECK(label_of(folder) == path);
+        CHECK_NOTHROW(nlohmann::json(label_of(toggle)).dump());
         // The message names the toggle by its whole tooltip.
         const nlohmann::json described = describe_dialog(&dialog);
         CHECK_NOTHROW(described.dump());
         CHECK(has(described["message"].get<std::string>(), "[ ] " + tip));
     }
 }
-
-namespace {
-
-// A label that can't be read, as a widget in a bad state might fail.
-class FailingLabel final : public wxStaticText
-{
-public:
-    explicit FailingLabel(wxWindow* parent) : wxStaticText(parent, wxID_ANY, "label") {}
-    wxString GetLabel() const override { throw std::runtime_error("unreadable"); }
-};
-
-} // namespace
 
 TEST_CASE("a toggle left without a label is named by its own tooltip, not by its neighbour's label", "[Mcp]")
 {
@@ -1907,7 +2233,7 @@ TEST_CASE("a dialog that can't be described is still listed, by its title", "[Mc
     }
 }
 
-TEST_CASE("ui_input false is refused on a selected radio button, which selecting another unselects", "[Mcp]")
+TEST_CASE("widget_set_value false is refused on a selected radio button, which selecting another unselects", "[Mcp]")
 {
 #if defined(__linux__)
     if (!std::getenv("DISPLAY") && !std::getenv("WAYLAND_DISPLAY"))
@@ -1916,8 +2242,8 @@ TEST_CASE("ui_input false is refused on a selected radio button, which selecting
     GuiApp app;
     REQUIRE(app.init.IsOk());
     {
-        McpServicePtr service(new McpService());
-        UiInspector   inspector(*service);
+        ModalTracker  modals;
+        UiInspector   inspector(modals, [] { return uint64_t(1); });
         wxFrame       frame(nullptr, wxID_ANY, "radios");
         auto*         first  = new wxRadioButton(&frame, wxID_ANY, "First", wxPoint(0, 0), wxDefaultSize, wxRB_GROUP);
         auto*         second = new wxRadioButton(&frame, wxID_ANY, "Second", wxPoint(0, 30));
@@ -2094,7 +2420,7 @@ TEST_CASE("a bed picking id decodes to its plate and icon", "[Mcp]")
 namespace {
 
 // A core whose tools need no UI thread: `build` outlives its reply budget until `release` is set,
-// then returns `build_result` (a slow CAD rebuild); `edit` succeeds at once; `wait` hands back a
+// then returns `build_result` (a slow CAD rebuild); `edit` succeeds at once; `app_wait` hands back a
 // job's result, or reports it still running, as the real tool does.
 struct JobJournal
 {
@@ -2102,7 +2428,7 @@ struct JobJournal
     UiInvoker                   invoker{ui, [] { return GuardState{}; }};
     JobRegistry                 jobs;
     Journal                     journal;
-    ToolRegistry                registry;
+    CommandCatalog              registry;
     std::atomic<bool>           release{false};
     ToolResult                  build_result;
     std::atomic<int>            builds{0};
@@ -2111,28 +2437,28 @@ struct JobJournal
 
     JobJournal()
     {
-        ToolDef build;
-        build.name      = "build";
+        NativeCommand build;
+        build.key       = "build";
         build.budget_ms = 100;
-        build.handler   = [this](const nlohmann::json&, ToolContext&) {
+        build.run       = [this](const nlohmann::json&, ToolContext&) {
             ++builds;
             while (!release)
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             return build_result;
         };
         registry.add(build);
-        ToolDef edit;
-        edit.name    = "edit";
-        edit.handler = [this](const nlohmann::json&, ToolContext&) {
+        NativeCommand edit;
+        edit.key     = "edit";
+        edit.run     = [this](const nlohmann::json&, ToolContext&) {
             ++edits;
             return ToolResult::ok({{"edited", true}});
         };
         registry.add(edit);
-        ToolDef wait;
-        wait.name        = "wait";
+        NativeCommand wait;
+        wait.key         = "app_wait";
         wait.guard       = GuardClass::Inspect;
         wait.inline_call = true;
-        wait.handler     = [this](const nlohmann::json& args, ToolContext&) {
+        wait.run         = [this](const nlohmann::json& args, ToolContext&) {
             const std::string job = args["job"].get<std::string>();
             if (auto r = jobs.wait(job, std::chrono::milliseconds(args.value("timeout_ms", 5000))))
                 return *r;
@@ -2165,39 +2491,39 @@ struct JobJournal
 
 } // namespace
 
-TEST_CASE("a mutation whose job fails after its reply is dropped from the script, which replays the rest", "[Mcp]")
+TEST_CASE("a mutation whose job fails after its reply is dropped from the replay, which replays the rest", "[Mcp]")
 {
     JobJournal h;
     h.build_result          = ToolResult::error("The thread could not be built");
     const std::string job   = h.start_build();
     h.release               = true;
-    const ToolResult failed = h.call("wait", {{"for", "job"}, {"job", job}});
+    const ToolResult failed = h.call("app_wait", {{"for", "job"}, {"job", job}});
     CHECK(failed.is_error);
     CHECK_FALSE(h.call("edit", {{"value", 3}}).is_error);
 
     nlohmann::json running;
-    const nlohmann::json script = h.journal.to_script("t", &running);
-    REQUIRE(script["steps"].size() == 1);
-    CHECK(script["steps"][0]["tool"] == "edit");
-    CHECK(script["steps"][0]["args"] == nlohmann::json{{"value", 3}});
+    const nlohmann::json exported = h.journal.to_replay("t", &running);
+    REQUIRE(exported["steps"].size() == 1);
+    CHECK(exported["steps"][0]["tool"] == "edit");
+    CHECK(exported["steps"][0]["args"] == nlohmann::json{{"value", 3}});
     CHECK(running.empty());
 
-    // The replay runs the edit alone, as a run_script job's children.
+    // The replay runs the edit alone, as a replay_run job's children.
     std::string                 err;
-    const std::optional<Script> parsed = parse_script(script.dump(), err);
+    const std::optional<Replay> parsed = parse_replay(exported.dump(), err);
     REQUIRE(parsed.has_value());
-    const std::string parent = h.jobs.create("run_script", "");
-    ScriptContext     sctx;
-    ScriptHost        host;
+    const std::string parent = h.jobs.create("replay_run", "");
+    ReplayContext     sctx;
+    ReplayHost        host;
     host.call     = [&](const std::string& tool, const nlohmann::json& args) { return h.core->call_child(*h.registry.find(tool), args, parent); };
     host.wait_job = [&](const std::string& id, int timeout_s) { return h.jobs.wait(id, std::chrono::seconds(timeout_s)); };
-    const nlohmann::json replay = run_script(*parsed, sctx, host);
+    const nlohmann::json replay = run_replay(*parsed, sctx, host);
     h.jobs.finish(parent, ToolResult::ok());
     CHECK(replay["passed"] == true);
     CHECK(h.builds.load() == 1);
     CHECK(h.edits.load() == 2);
-    // A script's own steps are not journaled.
-    CHECK(h.journal.to_script("t")["steps"].size() == 1);
+    // A replay's own steps are not journaled.
+    CHECK(h.journal.to_replay("t")["steps"].size() == 1);
 }
 
 TEST_CASE("an export while a mutation's job runs leaves the call out and names it, and keeps it once the job is done", "[Mcp]")
@@ -2206,19 +2532,19 @@ TEST_CASE("an export while a mutation's job runs leaves the call out and names i
     h.build_result        = ToolResult::ok({{"built", true}});
     const std::string job = h.start_build();
     CHECK_FALSE(h.call("edit", {{"value", 1}}).is_error);
-    // A wait that times out names the job too, but it is not the wait's own.
-    const ToolResult still = h.call("wait", {{"for", "job"}, {"job", job}, {"timeout_ms", 0}});
+    // An app_wait that times out names the job too, but it is not the app_wait's own.
+    const ToolResult still = h.call("app_wait", {{"for", "job"}, {"job", job}, {"timeout_ms", 0}});
     CHECK(still.data["status"] == "running");
 
     nlohmann::json running;
-    nlohmann::json steps = h.journal.to_script("t", &running)["steps"];
+    nlohmann::json steps = h.journal.to_replay("t", &running)["steps"];
     REQUIRE(steps.size() == 1);
     CHECK(steps[0]["tool"] == "edit");
     CHECK(running == nlohmann::json::array({{{"tool", "build"}, {"job", job}}}));
 
     h.release = true;
-    CHECK(h.call("wait", {{"for", "job"}, {"job", job}}).data["built"] == true);
-    steps = h.journal.to_script("t", &running)["steps"];
+    CHECK(h.call("app_wait", {{"for", "job"}, {"job", job}}).data["built"] == true);
+    steps = h.journal.to_replay("t", &running)["steps"];
     CHECK(running.empty());
     REQUIRE(steps.size() == 4);
     CHECK(steps[0]["tool"] == "build");
@@ -2230,128 +2556,128 @@ TEST_CASE("an export while a mutation's job runs leaves the call out and names i
     CHECK(steps[3]["args"]["job"] == "${jobs.job1}");
 }
 
-TEST_CASE("a job that waits on a dialog stays in the script, and a call yet to reply is left out", "[Mcp]")
+TEST_CASE("a job that waits on a dialog stays in the replay, and a call yet to reply is left out", "[Mcp]")
 {
     Journal        journal;
-    const uint64_t open = journal.begin("run_action", {{"id", "orca_command:open_preferences:orca"}});
+    const uint64_t open = journal.begin("action_run", {{"id", "orca_command:open_preferences:orca"}});
     journal.job_started(open, "j1");
-    journal.end(open, ToolResult::ok({{"status", "blocked_by_dialog"}, {"job", "j1"}, {"tool", "run_action"}}));
-    const uint64_t answer = journal.begin("dialog_respond", {{"button", "cancel"}});
+    journal.end(open, ToolResult::ok({{"status", "blocked_by_dialog"}, {"job", "j1"}, {"tool", "action_run"}}));
+    const uint64_t answer = journal.begin("dialog_answer", {{"button", "cancel"}});
     journal.job_started(answer, "j2");
     journal.job_ended(answer, ToolResult::ok());
     journal.end(answer, ToolResult::ok());
-    const uint64_t slice = journal.begin("slice", nlohmann::json::object());
+    const uint64_t slice = journal.begin("plate_slice", nlohmann::json::object());
     journal.job_started(slice, "j3");
-    journal.begin("screenshot", {{"target", "canvas"}});
+    journal.begin("window_screenshot", {{"target", "canvas"}});
 
     nlohmann::json running;
-    nlohmann::json steps = journal.to_script("t", &running)["steps"];
+    nlohmann::json steps = journal.to_replay("t", &running)["steps"];
     REQUIRE(steps.size() == 2);
     CHECK(steps[0]["save_as"] == "job1");
-    CHECK(steps[1]["tool"] == "dialog_respond");
-    CHECK(running == nlohmann::json::array({{{"tool", "slice"}, {"job", "j3"}}, {{"tool", "screenshot"}}}));
+    CHECK(steps[1]["tool"] == "dialog_answer");
+    CHECK(running == nlohmann::json::array({{{"tool", "plate_slice"}, {"job", "j3"}}, {{"tool", "window_screenshot"}}}));
 
-    // The dialog's answer follows it in the script, so it stays when its job then fails.
+    // The dialog's answer follows it in the replay, so it stays when its job then fails.
     journal.job_ended(open, ToolResult::error("Cancelled"));
-    // A job that ends before its reply is recorded is in the script at once.
+    // A job that ends before its reply is recorded is in the replay at once.
     journal.job_ended(slice, ToolResult::ok());
-    steps = journal.to_script("t", &running)["steps"];
+    steps = journal.to_replay("t", &running)["steps"];
     REQUIRE(steps.size() == 3);
-    CHECK(steps[0]["tool"] == "run_action");
-    CHECK(steps[2]["tool"] == "slice");
+    CHECK(steps[0]["tool"] == "action_run");
+    CHECK(steps[2]["tool"] == "plate_slice");
     CHECK_FALSE(steps[2].contains("await"));
-    CHECK(running == nlohmann::json::array({{{"tool", "screenshot"}}}));
+    CHECK(running == nlohmann::json::array({{{"tool", "window_screenshot"}}}));
 }
 
-TEST_CASE("a job that was running when a dialog was answered stays in the script before the answer", "[Mcp]")
+TEST_CASE("a job that was running when a dialog was answered stays in the replay before the answer", "[Mcp]")
 {
-    // A script past its reply budget opens Preferences, which a later call answers.
+    // A replay past its reply budget opens Preferences, which a later call answers.
     Journal        journal;
-    const uint64_t script = journal.begin("run_script", {{"path", "s.json"}});
-    journal.job_started(script, "j1");
-    journal.end(script, ToolResult::ok({{"status", "running"}, {"job", "j1"}, {"tool", "run_script"}}));
+    const uint64_t replay_call = journal.begin("replay_run", {{"path", "s.json"}});
+    journal.job_started(replay_call, "j1");
+    journal.end(replay_call, ToolResult::ok({{"status", "running"}, {"job", "j1"}, {"tool", "replay_run"}}));
     // A call still within its reply budget, whose dialog is answered before it replies.
-    const uint64_t open = journal.begin("run_action", {{"id", "orca_command:open_preferences:orca"}});
+    const uint64_t open = journal.begin("action_run", {{"id", "orca_command:open_preferences:orca"}});
     journal.job_started(open, "j2");
-    const uint64_t slice = journal.begin("slice", nlohmann::json::object());
+    const uint64_t slice = journal.begin("plate_slice", nlohmann::json::object());
     journal.job_started(slice, "j3");
-    journal.end(slice, ToolResult::ok({{"status", "running"}, {"job", "j3"}, {"tool", "slice"}}));
+    journal.end(slice, ToolResult::ok({{"status", "running"}, {"job", "j3"}, {"tool", "plate_slice"}}));
     journal.job_ended(slice, ToolResult::error("Cancelled"));
-    const uint64_t answer = journal.begin("dialog_respond", {{"button", "close"}}, true);
+    const uint64_t answer = journal.begin("dialog_answer", {{"button", "close"}}, true);
     journal.job_started(answer, "j4");
     journal.job_ended(answer, ToolResult::ok());
     journal.end(answer, ToolResult::ok());
     // Input with no dialog open ties nothing to the jobs then running.
-    const uint64_t click = journal.begin("ui_click", {{"target", "w1"}});
+    const uint64_t click = journal.begin("widget_click", {{"target", "w1"}});
     journal.job_started(click, "j5");
     journal.job_ended(click, ToolResult::ok());
     journal.end(click, ToolResult::ok());
-    const uint64_t later = journal.begin("run_action", {{"id", "obj_arrange"}});
+    const uint64_t later = journal.begin("action_run", {{"id", "obj_arrange"}});
     journal.job_started(later, "j6");
-    journal.end(later, ToolResult::ok({{"status", "running"}, {"job", "j6"}, {"tool", "run_action"}}));
-    journal.begin("ui_click", {{"target", "w2"}});
+    journal.end(later, ToolResult::ok({{"status", "running"}, {"job", "j6"}, {"tool", "action_run"}}));
+    journal.begin("widget_click", {{"target", "w2"}});
 
     nlohmann::json running;
-    nlohmann::json steps = journal.to_script("t", &running)["steps"];
+    nlohmann::json steps = journal.to_replay("t", &running)["steps"];
     REQUIRE(steps.size() == 5);
-    CHECK(steps[0]["tool"] == "run_script");
+    CHECK(steps[0]["tool"] == "replay_run");
     CHECK(steps[0]["await"] == false);
-    CHECK(steps[1]["tool"] == "run_action");
+    CHECK(steps[1]["tool"] == "action_run");
     CHECK(steps[1]["await"] == false);
     // The answer waits for its dialog, which the replayed job may open later than its reply.
-    CHECK(steps[2] == nlohmann::json({{"tool", "wait"}, {"args", {{"for", "dialog"}, {"timeout_s", 50}}}, {"expect", {{"/satisfied", {{"eq", true}}}}}}));
-    CHECK(steps[3]["tool"] == "dialog_respond");
-    CHECK(steps[4]["tool"] == "ui_click");
-    CHECK(running == nlohmann::json::array({{{"tool", "run_action"}, {"job", "j6"}}, {{"tool", "ui_click"}}}));
+    CHECK(steps[2] == nlohmann::json({{"tool", "app_wait"}, {"args", {{"for", "dialog"}, {"timeout_s", 50}}}, {"expect", {{"/satisfied", {{"eq", true}}}}}}));
+    CHECK(steps[3]["tool"] == "dialog_answer");
+    CHECK(steps[4]["tool"] == "widget_click");
+    CHECK(running == nlohmann::json::array({{{"tool", "action_run"}, {"job", "j6"}}, {{"tool", "widget_click"}}}));
 
     // They stay whatever their jobs' results: the answer after them needs a dialog one of them opens.
-    journal.job_ended(script, ToolResult::error("Step 4 failed"));
+    journal.job_ended(replay_call, ToolResult::error("Step 4 failed"));
     journal.job_ended(open, ToolResult::ok());
     journal.end(open, ToolResult::ok({{"ran", "orca_command:open_preferences:orca"}}));
-    steps = journal.to_script("t")["steps"];
+    steps = journal.to_replay("t")["steps"];
     REQUIRE(steps.size() == 5);
-    CHECK(steps[0]["tool"] == "run_script");
+    CHECK(steps[0]["tool"] == "replay_run");
     CHECK(steps[1]["await"] == false);
 }
 
 TEST_CASE("an exported answer to a dialog a job opens after its reply replays once the dialog is open", "[Mcp]")
 {
-    // A script replies running, opens Preferences later, and is answered while it keeps running.
+    // A replay replies running, opens Preferences later, and is answered while it keeps running.
     Journal        journal;
-    const uint64_t script = journal.begin("run_script", {{"path", "s.json"}});
-    journal.job_started(script, "j1");
-    journal.end(script, ToolResult::ok({{"status", "running"}, {"job", "j1"}, {"tool", "run_script"}}));
-    const uint64_t answer = journal.begin("dialog_respond", {{"button", "close"}}, true);
+    const uint64_t replay_call = journal.begin("replay_run", {{"path", "s.json"}});
+    journal.job_started(replay_call, "j1");
+    journal.end(replay_call, ToolResult::ok({{"status", "running"}, {"job", "j1"}, {"tool", "replay_run"}}));
+    const uint64_t answer = journal.begin("dialog_answer", {{"button", "close"}}, true);
     journal.job_started(answer, "j2");
     journal.job_ended(answer, ToolResult::ok());
     journal.end(answer, ToolResult::ok());
-    const uint64_t waited = journal.begin("wait", {{"for", "job"}, {"job", "j1"}});
+    const uint64_t waited = journal.begin("app_wait", {{"for", "job"}, {"job", "j1"}});
     journal.end(waited, ToolResult::ok());
-    journal.job_ended(script, ToolResult::ok());
+    journal.job_ended(replay_call, ToolResult::ok());
 
     std::string                 err;
-    const std::optional<Script> parsed = parse_script(journal.to_script("t").dump(), err);
+    const std::optional<Replay> parsed = parse_replay(journal.to_replay("t").dump(), err);
     REQUIRE(parsed.has_value());
-    // The replayed script opens its dialog 300 ms after its reply; an answer before that is refused.
+    // The replay opens its dialog 300 ms after its reply; an answer before that is refused.
     std::atomic<bool> dialog{false};
     std::thread       opener;
     std::vector<std::string> calls;
-    ScriptHost        host;
+    ReplayHost        host;
     host.call = [&](const std::string& tool, const nlohmann::json& args) {
         calls.push_back(tool);
-        if (tool == "run_script") {
+        if (tool == "replay_run") {
             opener = std::thread([&dialog] {
                 std::this_thread::sleep_for(std::chrono::milliseconds(300));
                 dialog = true;
             });
-            return ToolResult::ok({{"status", "running"}, {"job", "r1"}, {"tool", "run_script"}});
+            return ToolResult::ok({{"status", "running"}, {"job", "r1"}, {"tool", "replay_run"}});
         }
-        if (tool == "wait" && args["for"] == "dialog") {
+        if (tool == "app_wait" && args["for"] == "dialog") {
             for (int i = 0; i < 100 && !dialog; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             return ToolResult::ok({{"satisfied", dialog.load()}});
         }
-        if (tool == "dialog_respond") {
+        if (tool == "dialog_answer") {
             if (!dialog)
                 return ToolResult::error("No modal dialog is open");
             dialog = false;
@@ -2361,11 +2687,11 @@ TEST_CASE("an exported answer to a dialog a job opens after its reply replays on
         return ToolResult::ok({{"done", true}});
     };
     host.wait_job = [](const std::string&, int) { return std::optional<ToolResult>(ToolResult::ok()); };
-    ScriptContext        sctx;
-    const nlohmann::json replay = run_script(*parsed, sctx, host);
+    ReplayContext        sctx;
+    const nlohmann::json replay = run_replay(*parsed, sctx, host);
     opener.join();
     CHECK(replay["passed"] == true);
-    CHECK(calls == std::vector<std::string>{"run_script", "wait", "dialog_respond", "wait"});
+    CHECK(calls == std::vector<std::string>{"replay_run", "app_wait", "dialog_answer", "app_wait"});
 }
 
 TEST_CASE("an upload's row reaches 100 percent only once the host has answered", "[Mcp][PrintHost]")
@@ -2382,13 +2708,29 @@ TEST_CASE("an upload's row reaches 100 percent only once the host has answered",
     CHECK(percent(4096, 4096) == 99);
 }
 
-TEST_CASE("the send command is a Slice & Export command that takes no param", "[Mcp][SpeedDial]")
+TEST_CASE("the send command takes plates and its Slice & Export action takes no arguments", "[Mcp][SpeedDial]")
 {
-    const NativeCommand* send = NativeCommands::find("send_gcode");
+    const NativeCommand* send = NativeCommands::find("printer_send");
     REQUIRE(send != nullptr);
     CHECK(send->title == "Send G-code to printer host");
-    CHECK(send->group == "Slice & Export");
-    CHECK(send->param.type == CommandParamType::None);
-    CHECK(send->completion == CommandCompletion::None);
-    CHECK(send->description.find("get_state.uploads") != std::string::npos);
+    const auto [command, action] = Slic3r::GUI::find_command_action(NativeCommands::instance(), "send_gcode");
+    CHECK(command == send);
+    REQUIRE(action != nullptr);
+    CHECK(action->at("group") == "Slice & Export");
+    CHECK(action->at("args") == nlohmann::json::object());
+    const nlohmann::json& properties = send->input_schema.at("properties");
+    CHECK(properties.size() == 1);
+    CHECK(properties.contains("plates"));
+    CHECK(send->completion == CommandCompletion::Immediate);
+    CHECK(send->description.find("app_state.uploads") != std::string::npos);
+}
+
+TEST_CASE("action_run with a param is refused by name", "[Mcp][SpeedDial]")
+{
+    const NativeCommand* action_run = NativeCommands::find("action_run");
+    REQUIRE(action_run != nullptr);
+    nlohmann::json args{{"id", "x"}, {"param", "1"}};
+    CHECK_THAT(argument_error(*action_run, args), Catch::Matchers::ContainsSubstring("param"));
+    nlohmann::json given{{"id", "x"}, {"args", {{"percent", 50}}}};
+    CHECK(argument_error(*action_run, given).empty());
 }

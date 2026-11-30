@@ -45,12 +45,14 @@
 #include "ConfigManipulation.hpp"
 #include "OptionsGroup.hpp"
 #include "OptionStateRegistry.hpp"
+#include "Operations/Outcome.hpp"
 #include "libslic3r/Preset.hpp"
 //BBS: GUI refactor
 #include "Notebook.hpp"
 #include "ParamsPanel.hpp"
 #include "Widgets/TextInput.hpp"
 #include "Widgets/CheckBox.hpp" // ORCA
+#include "Widgets/LabeledCheckBox.hpp" // ORCA
 #include "Widgets/ComboBox.hpp"
 
 class TabCtrl;
@@ -188,8 +190,7 @@ protected:
 
    	struct PresetDependencies {
 		Preset::Type type	  = Preset::TYPE_INVALID;
-		::CheckBox*   checkbox = nullptr;
-		wxStaticText* checkbox_title = nullptr;
+		LabeledCheckBox*   checkbox = nullptr;
 		Button 	*btn  = nullptr;
 		std::string  key_list; // "compatible_printers"
 		std::string  key_condition;
@@ -374,7 +375,7 @@ public:
 
     // How this tab's preset switches answer their unsaved-changes prompts: by a person in
     // UnsavedChangesDialog (Ask), or with the dialog's Transfer or Discard without showing it, for a
-    // caller that already has the answer (MCP's select_preset). A caller sets it around one switch.
+    // caller that already has the answer (MCP's preset_select). A caller sets it around one switch.
     enum class DirtyPresetAnswer { Ask, Transfer, Discard };
     DirtyPresetAnswer m_dirty_preset_answer = DirtyPresetAnswer::Ask;
 
@@ -395,9 +396,17 @@ public:
 	bool        save_preset(std::string name = std::string(), bool detach = false, bool save_to_project = false, bool from_input = false, std::string input_name = "", bool plugin_warning_confirmed = false);
 	//void		save_preset(std::string name = std::string(), bool detach = false);
 
-	// Deletes the selected preset. `ask` false skips the confirmations, for a caller that has made the
+	// Deletes the selected preset. Prompts::Skip skips the confirmations, for a caller that has made the
 	// same checks itself; the refusal for a preset other presets inherit from still shows.
-	void		delete_preset(bool ask = true);
+	void		delete_preset(Ops::Prompts prompts = Ops::Prompts::Ask);
+    // What keeps a preset from being deleted: a system (or default) preset and a preset of a bundle are
+    // never deleted, and a base preset is not while other presets inherit from it.
+    enum class DeleteBlock { None, System, FromBundle, InheritedFrom };
+    // What keeps `preset` of `presets` from being deleted. The tab applies it in two places: it shows no
+    // Delete button for the first two (Preset::can_overwrite()), and delete_preset() refuses the third in
+    // a dialog. `inherited_by` gets the presets that inherit from it when it is a base preset, whatever
+    // blocks it first.
+    static DeleteBlock can_delete_preset(const PresetCollection& presets, const Preset& preset, std::vector<std::string>* inherited_by = nullptr);
 	void		toggle_show_hide_incompatible();
 	void		update_show_hide_incompatible_button();
 	void		update_ui_from_settings();
@@ -509,6 +518,7 @@ public:
 
 	DynamicPrintConfig*	get_config() { return m_config; }
     PresetCollection *  get_presets() { return m_presets; }
+    const std::vector<PageShp>& pages() const { return m_pages; }
     TabPresetComboBox *  get_combo_box() { return m_presets_choice; }
 
 	virtual void    on_value_change(const std::string& opt_key, const boost::any& value);
@@ -547,7 +557,8 @@ public:
     void        sync_excluder();
 	void        parse_extruder_selection(int selection, int &extruder_id, NozzleVolumeType &nozzle_type);
     int         calculate_selection_index_for_extruder(int extruder_id, NozzleVolumeType nozzle_type);
-	bool        get_extruder_sync_enable_state(int extruder_id);
+	std::vector<int> get_extruder_sync_targets(int extruder_id);
+	bool        extruder_sync_enabled();
 	int         get_current_active_extruder();
 
 	std::vector<wxString>  generate_extruder_options();
@@ -591,6 +602,10 @@ protected:
 
 // Resolves the same object/global settings owner for navigation and availability descriptions.
 Tab* get_tab_for_option(const std::string& opt_key, Preset::Type type);
+
+// The unsaved changes of `presets`' edited preset that UnsavedChangesDialog lists, all of which its Transfer moves:
+// the changed options (key#index for one entry of a vector) that a settings page shows in the current mode.
+std::vector<std::string> listed_dirty_options(const PresetCollection& presets);
 
 class TabPrint : public Tab
 {
@@ -791,6 +806,9 @@ public:
     void        update_pages(); // update m_pages according to printer technology
 	void        on_gcode_flavor_changed();
 	void		extruders_count_changed(size_t extruders_count);
+	// What a change of the Extruders field (Multimaterial page) does: the count, then the options list, the dirty
+	// marks and the variant switches that follow it.
+	void		change_extruders_count(size_t extruders_count);
 	PageShp		build_kinematics_page();
 	void		build_unregular_pages(bool from_initial_build = false);
 	void		on_preset_loaded() override;

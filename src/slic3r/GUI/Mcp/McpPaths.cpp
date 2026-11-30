@@ -1,5 +1,4 @@
 #include "McpPaths.hpp"
-#include "McpToken.hpp"
 
 #include "libslic3r/Utils.hpp"
 
@@ -7,11 +6,11 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/nowide/convert.hpp>
 #include <boost/system/error_code.hpp>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <ctime>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -155,42 +154,62 @@ std::optional<fs::path> resolve_output_dir(const std::string& path, std::string&
     return p;
 }
 
-std::optional<PathParam> parse_path_param(const std::string& param, std::string& err)
+namespace {
+
+// Set on the UI thread at startup, read by the threads that save files.
+std::mutex g_run_output_mutex;
+fs::path   g_run_output_dir;
+
+fs::path run_output_dir()
 {
-    PathParam out;
-    const auto first = param.find_first_not_of(" \t");
-    if (first != std::string::npos && param[first] == '{') {
-        const nlohmann::json j = nlohmann::json::parse(param, nullptr, false);
-        if (j.is_discarded() || !j.is_object() || !j.contains("path") || !j["path"].is_string()) {
-            err = "the parameter must be a path or {\"path\": \"...\", \"overwrite\": true}";
-            return std::nullopt;
-        }
-        out.path      = j["path"].get<std::string>();
-        out.overwrite = j.value("overwrite", false);
-    } else {
-        out.path = param;
-    }
-    if (out.path.empty()) {
-        err = "path is empty";
-        return std::nullopt;
-    }
-    return out;
+    std::lock_guard<std::mutex> lock(g_run_output_mutex);
+    return g_run_output_dir;
 }
+
+// The local time `when` as YYYYMMDD-HHMMSS, which the names of saved files and replay folders carry so they sort by it.
+std::string time_text(std::time_t when)
+{
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", std::localtime(&when));
+    return buf;
+}
+
+} // namespace
 
 fs::path output_dir()
 {
-    const fs::path dir = mcp_dir(path_from_utf8(data_dir())) / "out";
+    fs::path dir = run_output_dir();
+    if (dir.empty())
+        dir = path_from_utf8(data_dir()) / "automation" / "out";
     boost::system::error_code ec;
     fs::create_directories(dir, ec);
     return dir;
 }
 
+void set_run_output_dir(const fs::path& dir)
+{
+    std::lock_guard<std::mutex> lock(g_run_output_mutex);
+    g_run_output_dir = dir;
+}
+
+fs::path replay_output_dir(std::time_t when)
+{
+    fs::path base = run_output_dir();
+    if (base.empty())
+        base = path_from_utf8(temporary_dir()) / "orca_action_replay";
+    const std::string         stem = "replay-" + time_text(when);
+    boost::system::error_code ec;
+    for (int n = 1;; ++n) {
+        const fs::path dir = base / path_from_utf8(n == 1 ? stem : stem + "-" + std::to_string(n));
+        if (!fs::exists(dir, ec))
+            return dir;
+    }
+}
+
 fs::path timestamped_path(const fs::path& dir, const std::string& kind, const std::string& extension, const std::vector<std::string>& companions,
                           std::time_t when)
 {
-    char buf[32];
-    std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", std::localtime(&when));
-    const std::string         stem = "OrcaSlicer-" + kind + "-" + buf;
+    const std::string         stem = "OrcaSlicer-" + kind + "-" + time_text(when);
     boost::system::error_code ec;
     for (int n = 1;; ++n) {
         const std::string name  = n == 1 ? stem : stem + "-" + std::to_string(n);

@@ -1,11 +1,9 @@
 #include "RecordingSettings.hpp"
-#include "McpPaths.hpp"
 #include "VideoEncode.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "slic3r/GUI/I18N.hpp"
 
-#include <boost/filesystem/path.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -87,11 +85,12 @@ RecordingSettings load_recording_settings(const AppConfig& config)
         } catch (const std::exception&) {
         }
     };
-    number("quality", kMinQuality, kMaxQuality, s.quality);
+    number("jpeg_quality", kMinQuality, kMaxQuality, s.quality);
     number("crf", 0, kMaxCrf, s.crf);
     s.captions = config.get(kSection, "captions") == "true";
     s.pointer  = config.get(kSection, "pointer") == "true";
     s.encode   = config.get(kSection, "encode") == "true";
+    s.keep_raw_video_file = config.get(kSection, "keep_raw_video_file") == "true";
     if (const std::string codec = config.get(kSection, "codec"); !encoder_for(codec).empty())
         s.codec = codec;
     if (const std::string speed = config.get(kSection, "speed"); listed(encoder_speeds(), speed))
@@ -105,7 +104,7 @@ RecordingSettings load_recording_settings(const AppConfig& config)
 
 void save_recording_settings(AppConfig& config, const RecordingSettings& settings)
 {
-    config.set(kSection, "quality", std::to_string(settings.quality));
+    config.set(kSection, "jpeg_quality", std::to_string(settings.quality));
     config.set(kSection, "captions", settings.captions);
     config.set(kSection, "pointer", settings.pointer);
     config.set(kSection, "encode", settings.encode);
@@ -113,19 +112,12 @@ void save_recording_settings(AppConfig& config, const RecordingSettings& setting
     config.set(kSection, "crf", std::to_string(settings.crf));
     config.set(kSection, "speed", settings.speed);
     config.set(kSection, "profile", settings.profile);
+    config.set(kSection, "keep_raw_video_file", settings.keep_raw_video_file);
     config.set(kSection, "folder", settings.folder);
 }
 
-std::string apply_recording_overrides(RecordingSettings& settings, const json& overrides, bool& silent)
+std::string apply_recording_overrides(RecordingSettings& settings, const json& overrides)
 {
-    if (!overrides.is_object())
-        return "the parameter must be a JSON object";
-    static const std::vector<std::string> keys{"quality", "captions", "pointer", "encode", "encode_preset", "codec",
-                                               "crf",     "speed",    "profile", "folder", "silent"};
-    for (const auto& [key, value] : overrides.items())
-        if (!listed(keys, key))
-            return "unknown key \"" + key +
-                   "\": quality, captions, pointer, encode, encode_preset, codec, crf, speed, profile, folder or silent";
     const auto integer = [&](const char* key, int min, int max, int& out) -> std::string {
         if (!overrides.contains(key))
             return {};
@@ -154,7 +146,6 @@ std::string apply_recording_overrides(RecordingSettings& settings, const json& o
     };
 
     RecordingSettings s = settings;
-    bool              quiet = false;
     std::string       err;
     if (overrides.contains("encode_preset")) {
         const json&         v = overrides["encode_preset"];
@@ -167,10 +158,9 @@ std::string apply_recording_overrides(RecordingSettings& settings, const json& o
         }
         apply_encode_preset(s, *p);
     }
-    if (!(err = integer("quality", kMinQuality, kMaxQuality, s.quality)).empty() || !(err = flag("captions", s.captions)).empty() ||
-        !(err = flag("pointer", s.pointer)).empty() || !(err = flag("encode", s.encode)).empty() ||
-        !(err = text("codec", {"h265", "h264"}, s.codec)).empty() || !(err = integer("crf", 0, kMaxCrf, s.crf)).empty() ||
-        !(err = text("speed", encoder_speeds(), s.speed)).empty() || !(err = flag("silent", quiet)).empty())
+    if (!(err = flag("encode", s.encode)).empty() || !(err = text("codec", {"h265", "h264"}, s.codec)).empty() ||
+        !(err = integer("crf", 0, kMaxCrf, s.crf)).empty() || !(err = text("speed", encoder_speeds(), s.speed)).empty() ||
+        !(err = flag("keep_raw_video_file", s.keep_raw_video_file)).empty())
         return err;
     if (overrides.contains("profile")) {
         if (!(err = text("profile", codec_profiles(s.codec), s.profile)).empty())
@@ -178,23 +168,14 @@ std::string apply_recording_overrides(RecordingSettings& settings, const json& o
     } else {
         fit_profile(s);
     }
-    if (overrides.contains("folder")) {
-        const json& v = overrides["folder"];
-        if (!v.is_string())
-            return "folder must be the path of an existing directory";
-        const auto dir = resolve_output_dir(v.get<std::string>(), err);
-        if (!dir)
-            return "folder: " + err;
-        s.folder = path_to_utf8(*dir);
-    }
     settings = s;
-    silent   = quiet;
     return {};
 }
 
 json encode_arguments(const RecordingSettings& settings, const std::string& path)
 {
-    return {{"path", path}, {"codec", settings.codec}, {"crf", settings.crf}, {"speed", settings.speed}, {"profile", settings.profile}};
+    return {{"path", path},           {"codec", settings.codec},     {"crf", settings.crf},
+            {"speed", settings.speed}, {"profile", settings.profile}, {"keep_raw_video_file", settings.keep_raw_video_file}};
 }
 
 }}} // namespace Slic3r::GUI::Mcp

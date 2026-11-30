@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -28,6 +29,7 @@ class wxWebView;
 class wxEventLoopBase;
 class wxIdleEvent;
 class wxMenu;
+class wxMenuItem;
 class wxTopLevelWindow;
 struct ImGuiWindow;
 
@@ -43,7 +45,7 @@ class GLToolbarItem;
 
 namespace Mcp {
 
-class McpService;
+class ModalTracker;
 
 // What a ref or locator points at.
 struct UiTarget
@@ -79,7 +81,7 @@ struct UiTarget
     nlohmann::json      locator;
 };
 
-// A row of a list, tree, table or drop-down list, as ui_snapshot lists it and row locators find it.
+// A row of a list, tree, table or drop-down list, as widget_list lists it and row locators find it.
 struct ListRow
 {
     std::vector<std::string> path;        // labels from the top: the row's own label last
@@ -121,20 +123,31 @@ struct ClickOptions
     int         x = 0, y = 0;
 };
 
-// Lists and drives the GUI for the ui_* tools: wx widgets of every shown top-level window, the
+// Lists and drives the GUI for widget_list and the input tools: wx widgets of every shown top-level window, the
 // menus, the 3D canvases' toolbar items, gizmos and ImGui items. Input is synthesized as wx
 // events delivered to the widgets' own handlers (no OS input, focus or pointer needed), with
 // semantic activation for controls whose handlers listen to command events. UI thread only.
 class UiInspector
 {
 public:
-    explicit UiInspector(McpService& service) : m_service(service) {}
+    UiInspector(ModalTracker& modals, std::function<uint64_t()> ui_generation)
+        : m_modals(modals), m_ui_generation(std::move(ui_generation))
+    {}
     ~UiInspector() { capture_menus(false); }
     UiInspector(const UiInspector&)            = delete;
     UiInspector& operator=(const UiInspector&) = delete;
 
     // {tree, nodes, omitted}
     nlohmann::json snapshot(const SnapshotOptions& options);
+    // The open windows as window_list lists them, in widget_list's order: the main window, the windows
+    // that don't block, then the modal dialogs in the order they opened, so the topmost is last. Each
+    // has the ref widget_list gives it. A native dialog has no ref, and a window hidden from automation
+    // is listed by its title and kind alone, so an agent knows it is there and out of reach.
+    nlohmann::json windows();
+    // One window of windows(), `modal` saying whether it blocks the app: its title, kind and modal, then
+    // hidden or native for a window no tool reaches, else a new ref, web, x and y where the platform
+    // knows them, width, height, state and resizable. window_set replies with the same fields.
+    nlohmann::json window_entry(wxTopLevelWindow& window, bool modal);
     // The web views a snapshot with `options` walks whose pages it lists: shown ones under its
     // roots, and while a modal dialog is open only those in the topmost one. `behind` gets the
     // others under the roots, which are listed without their pages.
@@ -158,7 +171,7 @@ public:
     // dialog itself while one is open, else the focused window, else the 3D view shown.
     wxWindow* key_target(const UiTarget* target) const;
     // Mouse gestures on a 3D canvas: move, down, up, click, drag, wheel, at canvas pixels or at
-    // points of the model (not on the Design view, whose model is not Prepare's). `owner` started the call: "" for a client, else the job of the script
+    // points of the model (not on the Design view, whose model is not Prepare's). `owner` started the call: "" for a client, else the job of the run
     // running it, which a held press belongs to (see release_held()). It throws before the first
     // event when a point does not resolve; the caller ends a press held from before then.
     nlohmann::json mouse(GLCanvas3D& canvas, const nlohmann::json& gesture, const std::string& owner);
@@ -209,6 +222,8 @@ private:
                    const SnapshotOptions& options);
     void add_canvas_items(GLCanvas3D& canvas, int depth, std::vector<UiNode>& nodes, std::size_t& omitted, const SnapshotOptions& options);
     bool push(UiNode node, UiTarget target, std::vector<UiNode>& nodes, std::size_t& omitted, const SnapshotOptions& options);
+    // A new ref to `target`, live while what it names is.
+    std::string add_ref(UiTarget target);
     // What a locator finds, in snapshot order; resolve() and locator_for() share them.
     std::vector<wxWindow*>                                          match_windows(const nlohmann::json& locator);
     std::vector<std::pair<GLCanvas3D*, ImGuiWrapper::RecordedItem>> match_imgui(const nlohmann::json& locator);
@@ -229,12 +244,15 @@ private:
         std::string owner;
     };
 
-    McpService&                m_service;
+    ModalTracker&              m_modals;
+    // The UI generation refs carry, so that a ref into a rebuilt main window reads stale.
+    std::function<uint64_t()>  m_ui_generation;
     RefTable<UiTarget>         m_refs;
     std::optional<HeldGesture> m_held;
 
     // A call's window for taking menus: a closure running, or one that ended before the next idle and
-    // at most kMenuWindowGrace ago.
+    // at most kMenuWindowGrace ago. A capture an input armed keeps taking its menu past that, until the
+    // call reads it.
     static constexpr std::chrono::seconds kMenuWindowGrace{1};
     struct MenuWindow
     {
@@ -247,6 +265,7 @@ private:
     {
         int              token = 0;
         std::string      path;
+        std::string      tool; // the call that armed it
         wxEventLoopBase* loop  = nullptr;
         bool             fired = false;
         int              closed = 0;
@@ -274,18 +293,22 @@ private:
 // button's menu), the one the popup opened from, which on every port is the popup's parent. Guards and
 // `within` judge popup widgets by it.
 wxWindow* owning_window(wxWindow* w);
-// `w` is, or is inside, a top-level window named kHiddenFromAutomation.
+// `w`, one of its parents up to its top-level window, or that window (through a popup, the window the popup belongs
+// to) is named kHiddenFromAutomation: a dialog of the person's own, or a pane inside the main window such as the Run
+// Script panel.
 bool hidden_from_automation(const wxWindow* w);
+// A child walk leaves out a window named kHiddenFromAutomation and everything inside it.
+bool skipped_by_walks(const wxWindow* w);
 // "No modal dialog is open", naming the shown windows that don't block (the Plugins dialog) and how
 // to reach them, since an agent sees them as dialogs too. UI thread only.
-std::string no_modal_dialog(McpService& service);
+std::string no_modal_dialog(ModalTracker& modals);
 // What a locator's `within` names `w`'s window by: its top-level window's title, empty for the main
 // window, whose title follows the project name.
 std::string within_of(wxWindow* w);
-// The shown popups that opened from `top` or from its widgets, which ui_snapshot lists after it.
+// The shown popups that opened from `top` or from its widgets, which widget_list lists after it.
 std::vector<wxWindow*> popups_of(wxWindow* top);
 
-// How an agent reads a widget. ui_snapshot and a modal dialog's description (describe_dialog()) both
+// How an agent reads a widget. widget_list and a modal dialog's description (describe_dialog()) both
 // read controls through these, so they say the same about each one. UI thread only.
 
 // The role a window plays for an agent: button, checkbox, toggle, radio, combo, choice, spin, text,
@@ -299,6 +322,9 @@ std::string value_of(wxWindow* w);
 // an unset setting), -1 for a window with no check state. A selector's option button is checked
 // while it is the selected one (selector_option()).
 int checked_of(wxWindow* w);
+// The part of `w` that holds its check state, takes its click and is disabled: a LabeledCheckBox's own
+// CheckBox, since the panel around it stays enabled when it is disabled; `w` itself for any other window.
+wxWindow* check_part(wxWindow* w);
 // The name an agent knows a window by: a top-level window's title; for an input field, the setting it
 // edits or the label left of it on its row; else its own label, or an icon button's tooltip.
 std::string label_of(wxWindow* w);
@@ -332,7 +358,7 @@ struct SelectorChoices
 };
 std::optional<SelectorChoices> selector_choices(wxWindow* w);
 
-// Rows of the lists ui_snapshot reads: wxDataViewCtrl (every row, collapsed branches too), wxListBox and
+// Rows of the lists widget_list reads: wxDataViewCtrl (every row, collapsed branches too), wxListBox and
 // wxCheckListBox, wxListCtrl, Orca's DropDown, wxGrid (read-only) and the Design tab's DesignRowList.
 // Empty for other windows. With a `limit`, only shown rows are read (a tree's collapsed branches are
 // skipped), and at most `limit` of them: what a summary of the list costs, whatever its size.
@@ -357,7 +383,7 @@ nlohmann::json input_row(wxWindow& list, const ListRow& row, const std::string& 
 std::vector<GLCanvas3D*> live_canvases();
 // The Design tab's view once the tab is built, else null.
 GLCanvas3D* design_canvas();
-// live_canvases() and the Design view: the canvases the ui_* tools list, find items in and send
+// live_canvases() and the Design view: the canvases widget_list lists and the input tools find items in and send
 // input to. The gizmo state and the idle checks read live_canvases(), since the Design view has no
 // gizmos.
 std::vector<GLCanvas3D*> ui_canvases();
@@ -414,8 +440,21 @@ std::vector<SurfaceMesh> surface_meshes(const std::vector<GLVolume*>&           
 
 // A GL toolbar's items, with the visibility and enabled state the canvas's idle handler gives them
 // (GLToolbar::update_items_state()) brought up to date first: until that handler runs they keep the
-// state of the last idle event, so an item a `select` just enabled would still read disabled.
+// state of the last idle event, so an item an `object_select` just enabled would still read disabled.
 // `changed` tells whether a state changed, which the canvas has yet to draw.
 const std::vector<GLToolbarItem*>& toolbar_items(GLToolbar& toolbar, bool* changed = nullptr);
+
+// Gives every item of the menu tree `menu` belongs to the state a person opening it from `frame` sees: its
+// wxEVT_UPDATE_UI handlers run with the frame as their source, as the frame does when a menu of its menu bar
+// opens and wxWindow::PopupMenu() does for a menu shown from it (Windows' top bar). Until then an item keeps
+// the state of the last time a person opened its menu.
+void update_menu_ui(wxMenu& menu, wxWindow& frame);
+// Whether a person can pick `item`: it, each submenu entry leading to it and, in a menu bar, its menu's title
+// are enabled.
+bool menu_item_reachable(const wxMenuItem& item);
+// Picks a main-window menu item as a person opening its menu from `frame` does: refused with ToolFailure when
+// it would show disabled; a check item toggles, then the command goes through the menu to the frame. `path`
+// names the item in the reply and errors.
+nlohmann::json run_menu_item(wxMenuItem& item, wxWindow& frame, const std::string& path);
 
 }}} // namespace Slic3r::GUI::Mcp

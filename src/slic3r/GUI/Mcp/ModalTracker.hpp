@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,10 +27,15 @@ struct AutoAnswerRule
     std::string button;  // yes|no|ok|cancel|close|apply|<button label>|<numeric id>
     std::regex  compiled;
     int         uses = 0; // how often it answered a dialog
+    // An absolute UTF-8 path a matching file or folder picker returns as if a person had chosen it. A rule with
+    // a path answers pickers only, and only as they open (ModalTracker::Enter()).
+    std::string path;
+    bool        overwrite = false; // a save picker may return an existing file
 };
 
-// Builds a rule, compiling its pattern. Throws ToolFailure on an invalid pattern.
-AutoAnswerRule make_rule(const std::string& pattern, const std::string& button);
+// Builds a rule, compiling its pattern. Throws ToolFailure on an invalid pattern, a relative path, or a path
+// with any button but ok.
+AutoAnswerRule make_rule(const std::string& pattern, const std::string& button, const std::string& path = {}, bool overwrite = false);
 
 // Whether the rule's pattern is found in "title\nmessage" or in "title\ntext", where `text` is the
 // dialog's own text (describe_dialog()), or in the title alone for a dialog with no text (a web
@@ -56,15 +62,29 @@ public:
     std::uint64_t serial(const wxDialog* dialog) const;
     bool          is_open(std::uint64_t serial) const;
 
-    // Rule sets are layered so a script can add its own and drop exactly those when it ends.
-    // Returns the layer id to pass to pop_rules(). Any thread.
-    int  push_rules(std::vector<AutoAnswerRule> rules);
+    // Rule sets are layered so a run can add its own and drop exactly those when it ends.
+    // Returns the layer id to pass to pop_rules(). A layer pushed `paused` is never in force until resumed (set_paused()).
+    // Any thread.
+    int  push_rules(std::vector<AutoAnswerRule> rules, bool paused = false);
     void pop_rules(int layer);
+    // A paused layer answers no dialog, and rule_in_force() is false for it, until it is resumed: a Run Script session's
+    // rules act only while its work runs. Any thread.
+    void set_paused(int layer, bool paused);
     nlohmann::json rules_json() const;
-    // For a web dialog's answer, which ends later (start_web_answer()): whether layer `layer` still
-    // has the rule, and counting its use. Any thread.
+    // For an answer that runs or ends later (a queued press, a web dialog's start_web_answer()): whether
+    // layer `layer` (0: any) still has the rule and is not paused. Both pass over rules with a path, which answer
+    // only as a picker opens, so a path rule sharing a pattern and button with another never takes its uses. Any
+    // thread.
     bool rule_in_force(int layer, const std::string& pattern, const std::string& button) const;
-    void count_use(int layer, const std::string& pattern, const std::string& button);
+    // A rule of layer `layer` answered the dialog titled `title`: its uses grow, and the answer is reported
+    // (set_on_answered()). UI thread.
+    void count_use(int layer, const std::string& pattern, const std::string& button, const std::string& title,
+                   const std::string& message);
+    // Told each time a rule answers a dialog: the rule's layer, the dialog's title and message (empty when unknown),
+    // and the rule's pattern and button. UI thread; set before the first dialog.
+    using RuleAnswered = std::function<void(int layer, const std::string& title, const std::string& message, const std::string& pattern,
+                                            const std::string& button)>;
+    void set_on_answered(RuleAnswered fn) { m_on_answered = std::move(fn); }
 
     // [{title, message, class, native, buttons:[{id,label}]}] of the open modals, outermost first.
     // On the UI thread the dialogs are described as they are now, and that is published; other
@@ -73,7 +93,7 @@ public:
     bool           any_open() const;
 
     // What runs right before a rule presses a button, its wx one or its page's: as before any other
-    // click, the presses ui_mouse downs left on pages end first. UI thread only.
+    // click, the presses mouse_gesture downs left on pages end first. UI thread only.
     void set_before_press(std::function<void()> fn) { m_before_press = std::move(fn); }
     void before_press() const
     {
@@ -93,17 +113,19 @@ private:
     std::vector<std::uint64_t> m_serials; // m_stack's dialogs' serials
     std::uint64_t              m_last_serial = 0;
     std::function<void()>      m_before_press;
+    RuleAnswered               m_on_answered;
 
     mutable std::mutex                                     m_mutex;
     nlohmann::json                                         m_snapshot = nlohmann::json::array();
     std::vector<std::pair<int, std::vector<AutoAnswerRule>>> m_layers;
+    std::set<int>                                          m_paused_layers;
     int                                                    m_next_layer = 1;
 };
 
 // {title, message, class, native, buttons:[{id,label,enabled?}], web?} for a dialog. A wx dialog's
 // message reads it as a person does: its text, and its controls with their values and states, row by
 // row (DialogReader in the .cpp); `enabled` is false for a disabled button. `web` is true for a dialog
-// with a web view, whose page holds its controls (ui_snapshot root=dialog lists them). `text`, when
+// with a web view, whose page holds its controls (widget_list with target dialog lists them). `text`, when
 // given, receives the dialog's own text: its static text and html, one per line, without its
 // controls, which auto-answer rules also search (rule_matches()). UI thread only.
 nlohmann::json describe_dialog(wxDialog* dialog, std::string* text = nullptr);
@@ -139,7 +161,7 @@ bool is_secret_key(const std::string& key);
 // no wx children to inspect or click. An open message box can still be pressed on Windows and Linux
 // (message_box_buttons()); a picker can only be pre-answered.
 bool is_native_dialog(wxDialog* dialog);
-// True for file and directory pickers, which auto-answer rules can only cancel.
+// True for file and directory pickers, which an auto-answer rule answers with cancel, or with OK and its path.
 bool is_picker(wxDialog* dialog);
 // The buttons [{id, label}] of a native message box (wxMessageDialog) that can be pressed while it is
 // open, which describe_dialog() lists and the dialog functions below press by message to the OS's box.

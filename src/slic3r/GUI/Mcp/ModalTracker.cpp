@@ -1,8 +1,10 @@
 #include "ModalTracker.hpp"
 
-#include "McpTypes.hpp"
+#include "McpPaths.hpp"
+#include "WindowNames.hpp"
 #include "UiInspector.hpp"
 #include "WebPages.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/I18N.hpp"
 #include "slic3r/GUI/Widgets/Button.hpp"
@@ -10,7 +12,10 @@
 #include "slic3r/GUI/Widgets/RadioBox.hpp"
 #include "slic3r/GUI/Widgets/TextInput.hpp"
 
+#include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <wx/bookctrl.h>
 #include <wx/button.h>
@@ -74,7 +79,7 @@ using nlohmann::json;
 namespace {
 
 constexpr std::size_t kMaxMessage = 2000;
-// Rows of one list a message shows; ui_snapshot lists them all.
+// Rows of one list a message shows; widget_list lists them all.
 constexpr std::size_t kMaxListRows = 25;
 
 std::string lower(std::string s)
@@ -297,7 +302,7 @@ private:
             return std::nullopt;
         }
         const std::string kind     = kind_of(w);
-        const std::string disabled = enabled_in_dialog(w) ? "" : " (disabled)";
+        const std::string disabled = enabled_in_dialog(check_part(w)) ? "" : " (disabled)";
         if (kind == "canvas" || kind == "webview")
             return std::nullopt;
         if (auto* box = dynamic_cast<wxStaticBox*>(w)) {
@@ -395,7 +400,7 @@ private:
             text += (text.empty() ? "" : "\n") + line;
         }
         if (rows.size() > kMaxListRows)
-            text += "\n- … more rows (ui_snapshot lists them)";
+            text += "\n- … more rows (widget_list lists them)";
         return content(w, text);
     }
 
@@ -856,16 +861,24 @@ DialogPress press_dialog_button(wxDialog* dialog, int id)
     return DialogPress::Pressed;
 }
 
-AutoAnswerRule make_rule(const std::string& pattern, const std::string& button)
+AutoAnswerRule make_rule(const std::string& pattern, const std::string& button, const std::string& path, bool overwrite)
 {
     AutoAnswerRule rule;
-    rule.pattern = pattern;
-    rule.button  = button;
+    rule.pattern   = pattern;
+    rule.button    = button;
+    rule.path      = path;
+    rule.overwrite = overwrite;
     try {
         rule.compiled = std::regex(pattern, std::regex::ECMAScript | std::regex::icase);
     } catch (const std::regex_error& e) {
         throw ToolFailure("Invalid pattern \"" + pattern + "\": " + e.what());
     }
+    // A relative path would resolve against the GUI's working directory. Whether the path suits the picker
+    // that matches (an existing file, a folder, a new file) is known only once one opens.
+    if (!path.empty() && !path_from_utf8(path).is_absolute())
+        throw ToolFailure("A rule's path must be absolute: " + path);
+    if (!path.empty() && lower(button) != "ok")
+        throw ToolFailure("A rule with a path takes button \"ok\", not \"" + button + "\"");
     return rule;
 }
 
@@ -911,11 +924,13 @@ bool ModalTracker::is_open(std::uint64_t serial) const
 
 ModalTracker::~ModalTracker() { Unregister(); }
 
-int ModalTracker::push_rules(std::vector<AutoAnswerRule> rules)
+int ModalTracker::push_rules(std::vector<AutoAnswerRule> rules, bool paused)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     const int layer = m_next_layer++;
     m_layers.emplace_back(layer, std::move(rules));
+    if (paused)
+        m_paused_layers.insert(layer);
     return layer;
 }
 
@@ -923,6 +938,16 @@ void ModalTracker::pop_rules(int layer)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_layers.erase(std::remove_if(m_layers.begin(), m_layers.end(), [layer](const auto& l) { return l.first == layer; }), m_layers.end());
+    m_paused_layers.erase(layer);
+}
+
+void ModalTracker::set_paused(int layer, bool paused)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!paused)
+        m_paused_layers.erase(layer);
+    else if (std::any_of(m_layers.begin(), m_layers.end(), [layer](const auto& l) { return l.first == layer; }))
+        m_paused_layers.insert(layer);
 }
 
 json ModalTracker::rules_json() const
@@ -930,8 +955,16 @@ json ModalTracker::rules_json() const
     std::lock_guard<std::mutex> lock(m_mutex);
     json out = json::array();
     for (const auto& [layer, rules] : m_layers)
-        for (const AutoAnswerRule& r : rules)
-            out.push_back({{"layer", layer}, {"match", r.pattern}, {"button", r.button}, {"uses", r.uses}});
+        for (const AutoAnswerRule& r : rules) {
+            json rule{{"layer", layer}, {"match", r.pattern}, {"button", r.button}, {"uses", r.uses}};
+            if (!r.path.empty()) {
+                rule["path"]      = r.path;
+                rule["overwrite"] = r.overwrite;
+            }
+            if (m_paused_layers.count(layer) != 0)
+                rule["paused"] = true;
+            out.push_back(std::move(rule));
+        }
     return out;
 }
 
@@ -939,23 +972,30 @@ bool ModalTracker::rule_in_force(int layer, const std::string& pattern, const st
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     for (const auto& [id, rules] : m_layers)
-        if (layer == 0 || id == layer)
+        if ((layer == 0 || id == layer) && m_paused_layers.count(id) == 0)
             for (const AutoAnswerRule& r : rules)
-                if (r.pattern == pattern && r.button == button)
+                if (r.path.empty() && r.pattern == pattern && r.button == button)
                     return true;
     return false;
 }
 
-void ModalTracker::count_use(int layer, const std::string& pattern, const std::string& button)
+void ModalTracker::count_use(int layer, const std::string& pattern, const std::string& button, const std::string& title,
+                             const std::string& message)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& [id, rules] : m_layers)
-        if (layer == 0 || id == layer)
-            for (AutoAnswerRule& r : rules)
-                if (r.pattern == pattern && r.button == button) {
-                    ++r.uses;
-                    return;
-                }
+    int used = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto& [id, rules] : m_layers)
+            if (used == 0 && (layer == 0 || id == layer))
+                for (AutoAnswerRule& r : rules)
+                    if (r.path.empty() && r.pattern == pattern && r.button == button) {
+                        ++r.uses;
+                        used = id;
+                        break;
+                    }
+    }
+    if (used != 0 && m_on_answered)
+        m_on_answered(used, title, message, pattern, button);
 }
 
 json ModalTracker::snapshot()
@@ -995,6 +1035,62 @@ json undescribed(wxDialog* dialog)
     return entry;
 }
 
+// Answers `dialog`, a file or folder picker, with `rule`'s path: sets it on the picker and returns wxID_OK, so
+// ShowModal() returns, unseen, as if a person had chosen the path. A picker the path can't serve is cancelled
+// instead, and `why` says why.
+//
+// The picker never shows, so its caller reads the path from GetPath() right after the hook returns. On Windows and
+// macOS that is the path SetPath() stored (wxFileDialogBase, wxDirDialogBase; wxMSW's wxDirDialog::SetPath() only
+// turns '/' into '\' and drops trailing ones). wxGTK's own setters also hand the path to its GTK chooser, which loads
+// the folder later in the main loop, work that could outlive the dialog, and its wxDirDialog::SetPath() stores
+// nothing else (src/gtk/filedlg.cpp, src/gtk/dirdlg.cpp). So on GTK the path goes in through the base classes'
+// setters, which store it and start no folder load. wxGTK's wxDirDialog reads its path from there. Its wxFileDialog
+// asks the GTK chooser instead, unless ShowModal() was answered by a hook, which Orca's wxWidgets records and
+// announces with wxHAS_GTK_FILEDLG_HOOK_ANSWER; without that a file picker is cancelled, never answered with a path
+// its caller can't read.
+//
+// Multi-select pickers fill GetPaths() from their own list on every platform, never from SetPath(), so they are
+// cancelled; for the same reason a single-select picker's caller that reads GetPaths() instead of GetPath() gets an
+// empty list after a path answer.
+int answer_picker(wxDialog* dialog, const AutoAnswerRule& rule, std::string& why)
+{
+    auto* files   = dynamic_cast<wxFileDialogBase*>(dialog);
+    auto* folders = dynamic_cast<wxDirDialogBase*>(dialog);
+#if defined(__WXGTK__) && !defined(wxHAS_GTK_FILEDLG_HOOK_ANSWER)
+    if (files != nullptr) {
+        why = "this build's wxWidgets can't answer a GTK file picker with a path";
+        return wxID_CANCEL;
+    }
+#endif
+    if (files != nullptr ? files->HasFdFlag(wxFD_MULTIPLE) : folders->HasFlag(wxDD_MULTIPLE)) {
+        why = "multi-select pickers take no path";
+        return wxID_CANCEL;
+    }
+    // A save picker takes an output path, an open picker an existing file, a folder picker an existing folder.
+    const boost::filesystem::path path = path_from_utf8(rule.path);
+    boost::system::error_code     ec;
+    if (files != nullptr && files->HasFdFlag(wxFD_SAVE)) {
+        if (!resolve_output_path(rule.path, rule.overwrite, why))
+            return wxID_CANCEL;
+    } else if (files != nullptr ? !boost::filesystem::is_regular_file(path, ec) : !boost::filesystem::is_directory(path, ec)) {
+        why = (files != nullptr ? "file not found: " : "folder not found: ") + rule.path;
+        return wxID_CANCEL;
+    }
+    const wxString chosen = wxString::FromUTF8(rule.path);
+#ifdef __WXGTK__
+    if (files != nullptr)
+        files->wxFileDialogBase::SetPath(chosen);
+    else
+        folders->wxDirDialogBase::SetPath(chosen);
+#else
+    if (files != nullptr)
+        files->SetPath(chosen);
+    else
+        folders->SetPath(chosen);
+#endif
+    return wxID_OK;
+}
+
 } // namespace
 
 void ModalTracker::publish()
@@ -1016,7 +1112,7 @@ int ModalTracker::Enter(wxDialog* dialog)
     // An exception must never escape into ShowModal().
     try {
         // A window hidden from automation (the Python scripts setting) is the person's alone: no rule
-        // answers it, and leaving it off the stack keeps it out of the dialog tools and get_state.
+        // answers it, and leaving it off the stack keeps it out of the dialog tools and app_state.
         if (dialog != nullptr && dialog->GetName() == kHiddenFromAutomation)
             return wxID_NONE;
         // A description that fails leaves the dialog matched by its title alone, and tracked all the same.
@@ -1032,25 +1128,47 @@ int ModalTracker::Enter(wxDialog* dialog)
         const std::string message = info["message"].get<std::string>();
         const bool        web     = info.value("web", false);
         const bool        native  = is_native_dialog(dialog);
+        const bool        picker  = is_picker(dialog);
         // A web dialog's rule whose button is not one of its wx buttons is answered on its page, and a
         // wx dialog's rule once its button is pressed.
-        std::optional<std::tuple<int, std::string, std::string>> web_rule, wx_rule;
+        std::optional<std::tuple<int, std::string, std::string>> web_rule, wx_rule, used;
         const int         answer = [&] {
             std::lock_guard<std::mutex> lock(m_mutex);
-            for (auto layer = m_layers.rbegin(); layer != m_layers.rend(); ++layer)
+            for (auto layer = m_layers.rbegin(); layer != m_layers.rend(); ++layer) {
+                if (m_paused_layers.count(layer->first) != 0)
+                    continue;
                 for (AutoAnswerRule& rule : layer->second)
                     if (rule_matches(rule, title, message, text)) {
+                        // A rule with a path answers file and folder pickers only, never pressing OK on another
+                        // dialog it matches.
+                        if (!rule.path.empty()) {
+                            if (!picker)
+                                continue;
+                            std::string why;
+                            const int   id = answer_picker(dialog, rule, why);
+                            ++rule.uses;
+                            used.emplace(layer->first, rule.pattern, rule.button);
+                            // A picker is named by its prompt, as its title is often empty.
+                            if (why.empty())
+                                BOOST_LOG_TRIVIAL(info) << "MCP: auto-answered picker \"" << message << "\" with path \"" << rule.path
+                                                        << "\" (rule \"" << rule.pattern << "\")";
+                            else
+                                BOOST_LOG_TRIVIAL(warning) << "MCP: auto-answered picker \"" << message << "\" with cancel (rule \""
+                                                           << rule.pattern << "\"): " << why;
+                            return id;
+                        }
                         if (web && native_dialog_button(dialog, rule.button) == wxID_NONE) {
                             web_rule.emplace(layer->first, rule.pattern, rule.button);
                             return int(wxID_NONE);
                         }
                         const int id = resolve_dialog_button(dialog, rule.button);
                         // A file or folder picker answered with anything but cancel would return
-                        // without a path, so only cancel answers one; a message box only with a button
-                        // it has.
-                        if (id != wxID_NONE && (id == wxID_CANCEL || !is_picker(dialog)) && box_answers(dialog, id)) {
+                        // without a path, so a rule without one answers it only with cancel; a message box
+                        // only with a button it has.
+                        if (id != wxID_NONE && (id == wxID_CANCEL || !picker) && box_answers(dialog, id)) {
                             if (native) {
                                 ++rule.uses;
+                                used.emplace(layer->first, rule.pattern, rule.button);
                                 BOOST_LOG_TRIVIAL(info) << "MCP: auto-answered dialog \"" << title << "\" with " << rule.button
                                                         << " (rule \"" << rule.pattern << "\")";
                             } else
@@ -1058,8 +1176,13 @@ int ModalTracker::Enter(wxDialog* dialog)
                             return id;
                         }
                     }
+            }
             return int(wxID_NONE);
         }();
+        if (used && m_on_answered) {
+            const auto& [layer, pattern, button] = *used;
+            m_on_answered(layer, title, message, pattern, button);
+        }
         // A native dialog has no handlers to run: ShowModal() returns the id without showing it.
         if (answer != wxID_NONE && native)
             return answer;
@@ -1070,15 +1193,16 @@ int ModalTracker::Enter(wxDialog* dialog)
         }
         // A wx dialog's buttons do its work in their handlers (Transfer, Discard, Clone's Fill), which
         // a returned id would skip. So it opens, and the button is pressed once its modal loop runs, as
-        // dialog_respond does; the rule counts as used once that pressed the button or ended the
+        // dialog_answer does; the rule counts as used once that pressed the button or ended the
         // dialog. A button disabled by then leaves the dialog open. Queued on the dialog, the press goes
         // with it if it is destroyed first; a modal opened above it before then leaves it to
-        // dialog_respond. The tracker lives as long as the app.
+        // dialog_answer. The tracker lives as long as the app.
         if (wx_rule)
-            dialog->CallAfter([this, dialog, answer, title, rule = *wx_rule] {
-                if (top() != dialog)
-                    return;
+            dialog->CallAfter([this, dialog, answer, title, message, rule = *wx_rule] {
                 const auto& [layer, pattern, button] = rule;
+                // The rule may have been paused (a Run Script work ended) or dropped since the press was queued.
+                if (top() != dialog || !rule_in_force(layer, pattern, button))
+                    return;
                 before_press();
                 if (const DialogPress press = press_dialog_button(dialog, answer); press == DialogPress::Disabled || press == DialogPress::Hidden) {
                     BOOST_LOG_TRIVIAL(info) << "MCP: auto-answer rule \"" << pattern << "\" for dialog \"" << title << "\": its "
@@ -1086,14 +1210,15 @@ int ModalTracker::Enter(wxDialog* dialog)
                                             << "; the dialog stays open";
                     return;
                 }
-                count_use(layer, pattern, button);
+                count_use(layer, pattern, button, title, message);
                 BOOST_LOG_TRIVIAL(info) << "MCP: auto-answered dialog \"" << title << "\" with " << button << " (rule \"" << pattern
                                         << "\")";
             });
         if (web_rule) {
             const auto& [layer, pattern, button] = *web_rule;
             const int standard = standard_dialog_button(button);
-            start_web_answer(*this, dialog, layer, pattern, button, standard == wxID_CANCEL || standard == wxID_CLOSE ? standard : int(wxID_NONE));
+            start_web_answer(*this, dialog, layer, pattern, button, message,
+                             standard == wxID_CANCEL || standard == wxID_CLOSE ? standard : int(wxID_NONE));
         }
     } catch (...) {
     }

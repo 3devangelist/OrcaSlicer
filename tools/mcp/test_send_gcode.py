@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Checks sending G-code to a print host with the Speed Dial's send_gcode, read back through get_state.uploads.
+"""Checks printing and sending through a print host: printer_send's Speed Dial action (send_gcode), printer_send with
+plates, print_start and printer_test_host, read back through app_state.uploads, the open dialogs and an OctoPrint stub
+host.
+Its design is the test_send_gcode entry of tools/mcp/test-entries/windows_web.md.
 
     tools/mcp/orca_mcp.py launch
     tools/mcp/test_send_gcode.py
 
-Starts an OctoPrint-compatible stub host on a free loopback port. The command first refuses a printer that
-prints through the Bambu network (when the app starts on a Bambu printer) and one without a print host. Then
-the printer points at the stub, a cube is sliced, and each send runs send_gcode, sets the file name with
-ui_input and presses Upload with dialog_respond:
-- the stub answers 200 a few seconds after it has the whole file: meanwhile the row reads uploading at 99,
-  then completed, and the stub got the file without print=true;
-- the script exported from that send replays and uploads again;
-- the stub answers 500 after the same pause: the row never reads completed, ends as an error naming
-  HTTP 500, and the error dialog the queue opens closes with dialog_respond;
+Starts an OctoPrint-compatible stub host on a free loopback port, starts on the Generic Klipper Printer 0.4 nozzle,
+which sends through a print host as its own route, and reads the printer agents off, as start() leaves them: with
+them on, the Print button routes through an agent instead of the print host and could reach a printer. The
+print-host values are set on the printer as unsaved changes, so the preset's saved ones play no part. With no
+address, the sends and the host test are refused. With the stub's address, the host test answers; before slicing,
+print_start is refused, and Print all and Send all are refused as the Print button offers neither; once sliced,
+print_start and printer_send open the host's upload dialog, which the test cancels. Then each send runs the action,
+sets the file name with widget_set_value and presses Upload with dialog_answer:
+- the stub holds its answer once it has the whole file, until the row reads uploading at 99, then answers 200:
+  the row reads completed, and the stub got the file without print=true;
+- the replay exported from that send runs and uploads again;
+- the stub holds its answer the same way, then answers 500: the row never reads completed, ends as an error naming
+  HTTP 500, and the error dialog the queue opens closes with dialog_answer;
 - the stub answers 500 at once: the row still ends as an error rather than staying queued.
-Exits 0 when every check passes.
+Last, the host test fails on a port nothing listens on. Exits 0 when every check passes.
 """
 
 import http.server
@@ -24,24 +31,34 @@ import re
 import sys
 import tempfile
 import threading
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import orca_mcp  # noqa: E402
+from checks import (GENERIC_PLA, KLIPPER, KLIPPER_STD, Checks, dialogs, free_port, plates, start,  # noqa: E402
+                    undo_steps, unsaved, until, wait)
 
 MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "resources", "handy_models", "OrcaCube_v2.drc")
 SEND = "orca_command:send_gcode:orca"
-PAUSE_S = 3.0
+UPLOAD_DIALOG = "Send G-code to printer host"
+# The longest the stub holds an answer, for a test that never opens its gate.
+HOLD_LIMIT_S = 120.0
+ENDED = ("completed", "error", "cancelled")
+# The undo steps a change of the current plate logs: Plater::select_plate() takes one, and PartPlateList::select_plate()
+# another when the plate changes (as test_files has it).
+SELECTED = ["select partplate!", "select partplate!"]
 
 
 class StubHost:
     """An OctoPrint-compatible print host: it answers the version check, and takes a file posted to
-    /api/files/local, answering `status` `delay` seconds after it has read the whole request."""
+    /api/files/local, answering `status` once it has read the whole request and its gate is open. The gate starts
+    open; a test closes it with gate.clear() to catch an upload in flight, and opens it with gate.set()."""
 
     def __init__(self):
         self.status = 200
-        self.delay = 0.0
+        self.gate = threading.Event()
+        self.gate.set()
         self.uploads = []  # {"filename", "print"} of each file posted
+        self.version_checks = 0  # the GET /api/version requests answered
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -71,6 +88,7 @@ class StubHost:
 
             def do_GET(self):
                 if self.path.startswith("/api/version"):
+                    stub.version_checks += 1
                     self.reply(200, {"api": "0.1", "server": "1.10.0", "text": "OctoPrint 1.10.0"})
                 else:
                     self.reply(404, {"error": "not found"})
@@ -83,7 +101,7 @@ class StubHost:
                 printing = re.search(rb'name="print"\r\n\r\n(\w+)', body)
                 stub.uploads.append({"filename": name.group(1).decode() if name else None,
                                      "print": printing.group(1).decode() if printing else None})
-                time.sleep(stub.delay)
+                stub.gate.wait(HOLD_LIMIT_S)
                 if stub.status == 200:
                     self.reply(200, {"done": True})
                 else:
@@ -94,138 +112,198 @@ class StubHost:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
 
+def current_plate(client):
+    """The index of the current plate, from plate_list."""
+    return next(i for i, p in enumerate(plates(client)) if p["current"])
+
+
 def uploads(client):
-    return client.call("get_state").get("uploads", [])
+    return client.call("app_state").get("uploads", [])
 
 
 def send(client, filename):
-    """Sends the current plate as `filename` through the command's dialog and returns the new row's id."""
+    """Sends the current plate as `filename` through the action's dialog and returns the new row's id."""
     before = len(uploads(client))
-    blocked = client.call("run_action", id=SEND)
+    blocked = client.call("action_run", id=SEND)
     if blocked.get("status") != "blocked_by_dialog":
-        raise orca_mcp.McpError(f"send_gcode did not open its dialog: {blocked}", blocked)
-    client.call("ui_input", target={"class": "wxTextCtrl", "within": "Send G-code to printer host"}, value=filename, submit=False)
-    client.call("dialog_respond", button="Upload")
+        raise orca_mcp.McpError(f"the send_gcode action did not open its dialog: {blocked}", blocked)
+    client.call("widget_set_value", target={"class": "wxTextCtrl", "within": UPLOAD_DIALOG}, value=filename, submit=False)
+    client.call("dialog_answer", button="Upload")
     client.await_job(blocked)
     return before + 1
 
 
-def follow(client, row_id, timeout=120):
-    """Polls the row until it is done; returns every (state, progress) read and the last row."""
-    seen, deadline = [], time.time() + timeout
-    while time.time() < deadline:
+def follow(client, row_id, stub=None):
+    """Reads the row every 0.2 s until it ends (completed, error or cancelled), and returns every (state, progress)
+    read and the last row, or None for the row when 120 s pass first. With `stub`, whose closed gate holds the host's
+    answer, it first reads until the row is at (uploading, 99), the whole file sent and the answer still to come, or
+    has ended, and then opens the gate."""
+    seen = []
+
+    def row_when(holds):
         rows = [r for r in uploads(client) if r["id"] == row_id]
-        if rows:
-            row = rows[0]
-            seen.append((row["state"], row["progress"]))
-            if row["state"] in ("completed", "error", "cancelled"):
-                return seen, row
-        time.sleep(0.2)
-    return seen, None
+        if not rows:
+            return None
+        seen.append((rows[0]["state"], rows[0]["progress"]))
+        return rows[0] if holds(rows[0]) else None
 
-
-def refused(client, needle):
     try:
-        opened = client.call("run_action", id=SEND)
-    except orca_mcp.McpError as e:
-        return needle in str(e)
-    if opened.get("status") == "blocked_by_dialog":
-        client.call("dialog_respond", button="Cancel")
-        client.await_job(opened)
-    return False
+        if stub is not None:
+            try:
+                until(lambda: row_when(lambda r: (r["state"], r["progress"]) == ("uploading", 99) or r["state"] in ENDED),
+                      f"upload {row_id} reads uploading at 99", interval_s=0.2)
+            finally:
+                stub.gate.set()
+        return seen, until(lambda: row_when(lambda r: r["state"] in ENDED), f"upload {row_id} ends", timeout_s=120,
+                           interval_s=0.2)
+    except TimeoutError as e:
+        print(e, flush=True)
+        return seen, None
 
 
 def close_error_dialog(client):
-    state = client.call("wait", **{"for": "dialog", "timeout_s": 10})
-    dialogs = client.call("get_state")["dialogs"]
-    if not state.get("satisfied") or not dialogs:
+    state = client.call("app_wait", **{"for": "dialog", "timeout_s": 30})
+    open_dialogs = client.call("app_state")["dialogs"]
+    if not state.get("satisfied") or not open_dialogs:
         return None
-    client.call("dialog_respond", button="ok")
-    client.call("wait", **{"for": "no_dialog", "timeout_s": 10})
-    return dialogs[-1]
+    client.call("dialog_answer", button="ok")
+    client.call("app_wait", **{"for": "no_dialog", "timeout_s": 30})
+    return open_dialogs[-1]
 
 
 def main():
     client, _session = orca_mcp.session_client()
     stub = StubHost()
     work = tempfile.mkdtemp(prefix="orca-send-gcode-")
-    checks = []
+    t = Checks()
 
-    def check(name, ok, detail=""):
-        checks.append((name, bool(ok), detail))
+    def nothing_sent(name, call, code):
+        """`call` is refused with `code`, and afterwards app_state.uploads is as before, the stub got no file and no
+        dialog is open."""
+        rows, files = uploads(client), len(stub.uploads)
+        t.refused(f"{name}: refused", call, code=code)
+        t.equal(f"{name}: nothing sent", (uploads(client), len(stub.uploads), dialogs(client)), (rows, files, []))
 
+    def cancelled(name, tool, **args):
+        """`tool` opens the host's upload dialog, which Cancel closes, and nothing is sent."""
+        rows, files = uploads(client), len(stub.uploads)
+        blocked = client.call(tool, **args)
+        t.equal(f"{name}: held by its dialog", blocked.get("status"), "blocked_by_dialog")
+        t.equal(f"{name}: the dialog is the host's upload", [d["title"] for d in dialogs(client)], [UPLOAD_DIALOG])
+        client.call("dialog_answer", button="Cancel")
+        if blocked.get("status") == "blocked_by_dialog":
+            client.await_job(blocked)
+        t.equal(f"{name}: cancelled, nothing sent", (uploads(client), len(stub.uploads), dialogs(client)), (rows, files, []))
+
+    t.equal("start: the Klipper printer with its default process and filament", start(client),
+            {"printer": KLIPPER, "process": KLIPPER_STD, "filaments": [GENERIC_PLA]})
+    # With printer agents on, the Print button routes through an agent instead of the print host and could reach a
+    # printer: the test stops before any print call unless the agents read off, as start() leaves them.
+    agents = [p.get("value") for p in client.call("preferences_get", keys=["use_printer_agents"]).get("items", [])]
+    if not t.equal("start: the printer agents are off", agents, [False]):
+        raise SystemExit(f"use_printer_agents is {agents}: the print calls would reach a printer; the test sends nothing")
     client.call("dialog_auto_answer", rules=[{"match": "unsaved changes", "button": "no"}])
-    client.call("new_project", discard_changes=True)
-    client.call("open_files", paths=[os.path.abspath(MODEL)])
-    client.call("wait", **{"for": "idle"})
+    client.call("project_import", paths=[os.path.abspath(MODEL)])
+    wait(client, "idle")
 
-    found = client.call("list_actions", query="Send G-code")
-    check("list_actions finds the command", any(a["id"] == SEND for a in found["actions"]), found)
+    found = client.call("action_list", section="Slice & Export", limit=200)
+    t.check("action_list lists the send_gcode action", any(a["id"] == SEND for a in found["items"]), found)
 
-    # ---- Refusals ----
-    if client.call("get_state")["presets"]["printer"].startswith("Bambu Lab"):
-        client.call("set_settings", scope="printer", values={"bbl_use_printhost": False})
-        check("a Bambu network printer is refused", refused(client, "Print plate"))
-        client.call("set_settings", scope="printer", values={"bbl_use_printhost": True})
+    # ---- No address ----
     # Plain G-code, so the dialog proposes a .gcode name (a .gcode.3mf would make it confirm the suffix).
-    client.call("set_settings", scope="printer", values={"host_type": "octoprint", "print_host": "", "use_3mf": False})
-    check("a printer without a print host is refused", refused(client, "no print host"))
+    client.call("settings_set", type="printer", values={"host_type": "octoprint", "print_host": "", "use_3mf": False})
+    nothing_sent("the action, with no address", lambda: client.call("action_run", id=SEND), "no_print_host")
+    nothing_sent("printer_send {plates: 0}, with no address", lambda: client.call("printer_send", plates=0), "no_print_host")
+    t.refused("printer_test_host, with no address: refused", lambda: client.call("printer_test_host"), code="no_print_host")
+    t.equal("printer_test_host, with no address: no dialog", dialogs(client), [])
+    # The values set are the Klipper printer's own, so the preset differs from its stored self only by what a refused
+    # call would have changed.
+    t.equal("the refused calls changed nothing in the printer preset", unsaved(client, "printer"), [])
 
-    client.call("set_settings", scope="printer", values={"print_host": f"127.0.0.1:{stub.port}"})
-    sliced = client.call("slice")
-    check("the cube slices", sliced["plates"][0]["outcome"] == "ok", sliced)
+    # ---- The stub's address, the cube not sliced ----
+    client.call("settings_set", type="printer", values={"print_host": f"127.0.0.1:{stub.port}"})
+    checked = stub.version_checks
+    tested = client.call("printer_test_host")
+    t.equal("printer_test_host answered by the stub", (tested.get("ok"), tested.get("message")),
+            (True, "Connection to OctoPrint is working correctly."))
+    t.equal("printer_test_host: the stub answered one more version check", stub.version_checks, checked + 1)
+    t.equal("printer_test_host: no dialog", dialogs(client), [])
+    nothing_sent("print_start, not sliced", lambda: client.call("print_start"), "not_sliced")
+    nothing_sent("print_start {plates: \"all\"}", lambda: client.call("print_start", plates="all"), "all_plates_not_offered")
+    nothing_sent("printer_send {plates: \"all\"}", lambda: client.call("printer_send", plates="all"), "all_plates_not_offered")
 
-    # ---- The host answers 200 after a pause ----
-    client.call("export_script", clear=True)
-    stub.status, stub.delay = 200, PAUSE_S
-    seen, row = follow(client, send(client, "mcp_send_ok.gcode"))
-    check("the upload completes", row is not None and row["state"] == "completed" and row["progress"] == 100, row)
-    check("the row reads uploading at 99 while the host has yet to answer", ("uploading", 99) in seen, seen)
-    check("the row names the file and the host", row is not None and row["filename"] == "mcp_send_ok.gcode"
-          and str(stub.port) in row["host"], row)
-    check("the stub got the file, not to print", stub.uploads[-1:] == [{"filename": "mcp_send_ok.gcode", "print": "false"}],
-          stub.uploads)
+    # A plate named in a refused call: selected for the Print button's check, then the plate that was current put back,
+    # as a refused export that names a plate does.
+    client.call("plate_add")
+    client.call("plate_select", plate=1)
+    undo_steps(client)
+    nothing_sent("print_start {plates: 0}, not sliced", lambda: client.call("print_start", plates=0), "not_sliced")
+    t.equal("print_start {plates: 0}: plate 1 is current again", current_plate(client), 1)
+    t.equal("print_start {plates: 0}: the undo steps, two changes of plate", undo_steps(client), SELECTED + SELECTED)
+    client.call("plate_select", plate=0)
+
+    # ---- Sliced ----
+    sliced = client.call("plate_slice")
+    t.equal("the cube slices", sliced["plates"][0]["outcome"], "ok")
+    cancelled("print_start", "print_start")
+    cancelled("printer_send {plates: 0}", "printer_send", plates=0)
+    # The plate a call names stays selected; plate 0 stays current for the steps below.
+    client.call("plate_select", plate=1)
+    undo_steps(client)
+    cancelled("printer_send {plates: 0}, plate 1 current", "printer_send", plates=0)
+    t.equal("printer_send {plates: 0}: plate 0 is current", current_plate(client), 0)
+    t.equal("printer_send {plates: 0}: the undo steps, one change of plate", undo_steps(client), SELECTED)
+
+    # ---- The host answers 200 once the upload is caught in flight ----
+    client.call("replay_export", clear=True)
+    stub.status = 200
+    stub.gate.clear()
+    seen, row = follow(client, send(client, "mcp_send_ok.gcode"), stub)
+    t.check("the upload completes", row is not None and row["state"] == "completed" and row["progress"] == 100, row)
+    t.check("the row reads uploading at 99 while the host has yet to answer", ("uploading", 99) in seen, seen)
+    t.check("the row names the file and the host", row is not None and row["filename"] == "mcp_send_ok.gcode"
+            and str(stub.port) in row["host"], row)
+    t.equal("the stub got the file, not to print", stub.uploads[-1:], [{"filename": "mcp_send_ok.gcode", "print": "false"}])
 
     # ---- The exported send replays ----
     path = os.path.join(work, "send.json")
-    exported = client.call("export_script", path=path, overwrite=True)
-    # Each step that acts on the dialog follows a wait for it, since the replayed command may open it late.
-    check("the send exports as run_action, ui_input and dialog_respond, each after a wait for the dialog, and the "
-          "wait for the command",
-          [s["tool"] + ("(dialog)" if s["tool"] == "wait" and s["args"]["for"] == "dialog" else "")
-           for s in exported["script"]["steps"]] ==
-          ["run_action", "wait(dialog)", "ui_input", "wait(dialog)", "dialog_respond", "wait"],
-          exported["script"])
+    exported = client.call("replay_export", path=path, overwrite=True)
+    # Each step that acts on the dialog follows an app_wait for it, since the replayed action may open it late.
+    t.equal("the send exports as action_run, widget_set_value and dialog_answer, each after an app_wait for the dialog, "
+            "and the app_wait for the action",
+            [s["tool"] + ("(dialog)" if s["tool"] == "app_wait" and s["args"]["for"] == "dialog" else "")
+             for s in exported["replay"]["steps"]],
+            ["action_run", "app_wait(dialog)", "widget_set_value", "app_wait(dialog)", "dialog_answer", "app_wait"])
     count = len(uploads(client))
-    replay = client.await_job(client.call("run_script", path=path, out_dir=os.path.join(work, "replay")))
-    check("the script replays", replay.get("passed") is True, replay)
+    replay = client.await_job(client.call("replay_run", path=path, out_dir=os.path.join(work, "replay")))
+    t.check("the replay runs", replay.get("passed") is True, replay)
     _seen, row = follow(client, count + 1)
-    check("and uploads again", row is not None and row["state"] == "completed" and len(stub.uploads) == 2, (row, stub.uploads))
+    t.check("and uploads again", row is not None and row["state"] == "completed" and len(stub.uploads) == 2, (row, stub.uploads))
 
-    # ---- The host answers 500 after a pause ----
-    stub.status, stub.delay = 500, PAUSE_S
-    seen, row = follow(client, send(client, "mcp_send_refused.gcode"))
-    check("a refused upload ends as an error", row is not None and row["state"] == "error" and "HTTP 500" in row.get("error", ""), row)
-    check("its row never reads completed", all(s != "completed" for s, _p in seen), seen)
-    check("it reads uploading at 99 until the host answers", ("uploading", 99) in seen, seen)
+    # ---- The host answers 500 once the upload is caught in flight ----
+    stub.status = 500
+    stub.gate.clear()
+    seen, row = follow(client, send(client, "mcp_send_refused.gcode"), stub)
+    t.check("a refused upload ends as an error", row is not None and row["state"] == "error" and "HTTP 500" in row.get("error", ""), row)
+    t.check("its row never reads completed", all(s != "completed" for s, _p in seen), seen)
+    t.check("it reads uploading at 99 until the host answers", ("uploading", 99) in seen, seen)
     dialog = close_error_dialog(client)
-    check("the queue's error dialog closes with dialog_respond", dialog is not None and not client.call("get_state")["dialogs"], dialog)
+    t.check("the queue's error dialog closes with dialog_answer", dialog is not None and not client.call("app_state")["dialogs"], dialog)
 
     # ---- The host answers 500 at once ----
-    stub.delay = 0.0
     _seen, row = follow(client, send(client, "mcp_send_fast.gcode"))
-    check("an upload refused at once ends as an error", row is not None and row["state"] == "error", row)
+    t.check("an upload refused at once ends as an error", row is not None and row["state"] == "error", row)
     close_error_dialog(client)
 
-    # Leave an empty project behind, so a script run next on this app does not meet its unsaved changes.
-    client.call("new_project", discard_changes=True)
-    client.call("dialog_auto_answer", rules=[])
+    # ---- A port nothing listens on ----
+    # free_port() is a port the system handed out and closed again, so no host answers on it.
+    client.call("settings_set", type="printer", values={"print_host": f"127.0.0.1:{free_port()}"})
+    tested = client.call("printer_test_host")
+    t.check("printer_test_host on a closed port fails, saying it could not connect",
+            tested.get("ok") is False and str(tested.get("message", "")).startswith("Could not connect to OctoPrint"), tested)
+    t.equal("printer_test_host on a closed port: no dialog", dialogs(client), [])
     stub.server.shutdown()
-    failed = [c for c in checks if not c[1]]
-    for name, ok, detail in checks:
-        print(("PASS " if ok else "FAIL ") + name + ("" if ok or detail == "" else f": {detail}"))
-    print(f"{len(checks) - len(failed)}/{len(checks)} checks passed")
-    return 1 if failed else 0
+    return t.exit_code()
 
 
 if __name__ == "__main__":

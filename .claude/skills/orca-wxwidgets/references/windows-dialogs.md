@@ -463,12 +463,14 @@ ignored (observed; recorded in `GUI_App::window_pos_restore`, not documented by 
 
 **OrcaSlicer geometry persistence.** Orca uses `AppConfig`, not `wxPersistentTLW`:
 `GUI_App::window_pos_save` / `window_pos_restore` / `window_pos_sanitize` / `window_pos_center` (key
-`window_<name>`, a `WindowMetrics` = screen rect + maximized; restore skips `SetPosition` on Wayland), and
-`on_window_geometry(tlw, callback)` (`GUI_Utils.cpp`) to run the callback when geometry is real — MSW
-immediately (no `wxEVT_SHOW` for windows created maximized), Linux on `wxEVT_SHOW` + `CallAfter`, macOS on
-`wxEVT_SHOW`. `GUI_App::persist_window_geometry(window, default_maximized)` saves on
-`wxEVT_CLOSE_WINDOW` (then `Skip()`) but always uses the key `window_mainframe`, whatever the window's
-name — for any other window call `window_pos_save/restore` with its own name.
+`window_<name>`, a `WindowMetrics` = screen rect + maximized; restore skips `SetPosition` on Wayland and,
+on X11, skips `SetSize` when the saved state is maximized; `window_pos_sanitize` returns early for a
+maximized or fullscreen window on X11), and `on_window_geometry(tlw, callback)` (`GUI_Utils.cpp`) to run
+the callback when geometry is real — MSW immediately (no `wxEVT_SHOW` for windows created maximized),
+Linux on `wxEVT_SHOW` + `CallAfter`, macOS on `wxEVT_SHOW`.
+`GUI_App::persist_window_geometry(window, default_maximized)` saves on
+`wxEVT_CLOSE_WINDOW` (then `Skip()`) and restores under the window's own name, so the main frame
+(`"mainframe"`) and the non-modal settings dialog (`"settings_dialog"`) keep separate entries.
 
 **Pitfalls.**
 - **Rule:** When restoring a top-level window (the main frame after hiding a popup or overlay frame, or a
@@ -507,7 +509,7 @@ name — for any other window call `window_pos_save/restore` with its own name.
   A `WebViewHostDialog` subclass calls the inherited `restore_z_order()` after each such modal, on every
   outcome including Cancel.
   Cite: 0a0d59b76b (`PluginsDialog`: also passed as the `restore` callback of
-  `detail::run_off_thread_with_progress`); `ScriptRunnerDialog::open_file`.
+  `detail::run_off_thread_with_progress`); `ActionReplayDialog::open_file`.
 - **Rule:** On macOS, when a secondary dialog raises the main window on purpose (to give it the keyboard
   focus for work that acts on it) and must stay in sight meanwhile, attach it as a Cocoa child window of the
   main window for that span — `keep_window_above(GetHandle(), mainframe->GetHandle(), true)`
@@ -518,7 +520,7 @@ name — for any other window call `window_pos_save/restore` with its own name.
   it also moves with its parent, so attach it only for the span. wx detaches it on `Hide()` and in the
   window's destructor (`src/osx/cocoa/nonownedwnd.mm:767-768, 990-991`), so closing the dialog midway
   needs no extra step.
-  Cite: `ScriptRunnerDialog::run` (a run's progress and Stop button; the dialog takes the focus back with
+  Cite: `ActionReplayDialog::run` (a run's progress and Stop button; the dialog takes the focus back with
   `restore_z_order()` when the run finishes).
 - **Rule:** Never position windows by absolute coordinates on Wayland, and never expect `SetIcon` to show on
   macOS or Wayland.

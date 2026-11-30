@@ -202,8 +202,10 @@ std::vector<CapturedCapability> PythonPluginBridge::finalize_plugin_capture(cons
             }
             const bool has_permission_request =
                 !requested_permissions.fs_read.empty() || !requested_permissions.fs_readwrite.empty() ||
+                !requested_permissions.fs_create.empty() || !requested_permissions.fs_delete.empty() ||
                 !requested_permissions.network_http.empty() || !requested_permissions.network_socket.empty() ||
-                !requested_permissions.process.empty() || requested_permissions.threading;
+                !requested_permissions.process.empty() || requested_permissions.threading ||
+                requested_permissions.tools;
             if (has_permission_request) {
                 bool granted = false;
                 {
@@ -218,39 +220,18 @@ std::vector<CapturedCapability> PythonPluginBridge::finalize_plugin_capture(cons
                     return {};
                 }
             }
-            // Calling tools is asked on its own, after the rest: a refusal leaves the plugin loading without it.
-            if (requested_permissions.tools) {
-                bool granted = false;
-                {
-                    py::gil_scoped_release release;
-                    granted = PluginAuditManager::instance().request_tools_permission(plugin_key);
-                }
-                if (!granted)
-                    BOOST_LOG_TRIVIAL(info) << "Plugin " << plugin_key << " loads without the tools permission";
-            }
-            std::vector<PluginOperation> declared;
+            std::vector<PluginOperation> operations;
             {
                 std::lock_guard<std::mutex> lock(g_registry_mutex);
                 auto it = g_pending_operations.find(capture_key);
                 if (it != g_pending_operations.end()) {
-                    declared = std::move(it->second);
+                    operations = std::move(it->second);
                     g_pending_operations.erase(it);
                 }
             }
-            std::vector<PluginOperation> granted_operations;
-            for (PluginOperation& op : declared) {
-                bool granted = false;
-                {
-                    py::gil_scoped_release release;
-                    granted = PluginAuditManager::instance().request_operation_permission(plugin_key, op.name, op.description);
-                }
-                if (granted) {
-                    op.plugin_key = plugin_key;
-                    granted_operations.push_back(std::move(op));
-                } else
-                    BOOST_LOG_TRIVIAL(info) << "Plugin " << plugin_key << " does not offer its operation " << op.name;
-            }
-            PluginOperations::instance().stage(plugin_key, std::move(granted_operations));
+            for (PluginOperation& op : operations)
+                op.plugin_key = plugin_key;
+            PluginOperations::instance().stage(plugin_key, std::move(operations));
         } catch (py::error_already_set& err) {
             log_python_exception_keep(err);
             error = err.what();
@@ -761,12 +742,11 @@ not a capability.)pbdoc");
         py::arg("changes") = true,
         R"pbdoc(Offer an operation to AI agents and scripts while OrcaSlicer loads your module.
 
-The person is asked whether to allow each operation; an allowed one is reached as
-"plugin.<plugin>.<name>" through api_call and orca.host.tools.call. handler, which is required, is
-called as handler(args) with the arguments as a dict, validated against schema (a JSON Schema object,
-or None for an operation that takes no arguments); it runs under the plugin's identity and permissions
-and returns a JSON value. Pass handler by position after schema, or as handler= on its own.
-changes=False marks an operation that only reads.)pbdoc");
+It is reached as "plugin.<plugin>.<name>" through tool_call and orca.host.tools.call once the plugin
+has loaded. handler, which is required, is called as handler(args) with the arguments as a dict,
+validated against schema (a JSON Schema object, or None for an operation that takes no arguments); it
+runs under the plugin's identity and permissions and returns a JSON value. Pass handler by position
+after schema, or as handler= on its own. changes=False marks an operation that only reads.)pbdoc");
 
     m.def(
         "request_permissions",
@@ -777,6 +757,8 @@ changes=False marks an operation that only reads.)pbdoc");
            const std::vector<std::string>& process,
            bool                            threading,
            const std::vector<std::string>& network,
+           const std::vector<std::string>& fs_create,
+           const std::vector<std::string>& fs_delete,
            bool                            tools) {
             if (g_active_plugin_key.empty())
                 throw py::value_error("request_permissions() called outside plugin discovery context");
@@ -791,9 +773,33 @@ changes=False marks an operation that only reads.)pbdoc");
             };
             reject_empty("fs_read", fs_read);
             reject_empty("fs_readwrite", fs_readwrite);
+            reject_empty("fs_create", fs_create);
+            reject_empty("fs_delete", fs_delete);
             reject_empty("network_http", network_http);
             reject_empty("network_socket", network_socket);
             reject_empty("process", process);
+
+            // Create/delete declarations name folders. A trailing "/*" is a tree grant covering
+            // the folder and its subfolders; a sole "*" is the full-access form. Any other
+            // wildcard is rejected instead of being stored as a literal folder name or widened
+            // into a grant. request_permissions() resolves and validates the path itself.
+            const auto validate_folder_entries = [](const char* name, const std::vector<std::string>& folders) {
+                const bool full_access = folders.size() == 1 && folders.front() == "*";
+                for (const std::string& folder : folders) {
+                    if (folder == "*") {
+                        if (!full_access)
+                            throw py::value_error(std::string("request_permissions(") + name +
+                                                  "=...) accepts \"*\" only on its own");
+                        continue;
+                    }
+                    if (folder.find('*') != std::string::npos &&
+                        !PluginAuditManager::is_create_delete_tree_grant(folder))
+                        throw py::value_error(std::string("request_permissions(") + name +
+                                              "=...) accepts \"*\" only as the final /* of a folder tree");
+                }
+            };
+            validate_folder_entries("fs_create", fs_create);
+            validate_folder_entries("fs_delete", fs_delete);
 
             // A network URL is reduced to scheme://host, so one grant covers every path, query
             // and port on that host. It is recorded as an HTTP grant; network_permission_matches
@@ -821,6 +827,8 @@ changes=False marks an operation that only reads.)pbdoc");
 
             add_targets(requested.fs_read, fs_read);
             add_targets(requested.fs_readwrite, fs_readwrite);
+            add_targets(requested.fs_create, fs_create);
+            add_targets(requested.fs_delete, fs_delete);
             add_targets(requested.network_http, network_http);
             add_targets(requested.network_http, normalized_network);
             add_targets(requested.network_socket, network_socket);
@@ -828,7 +836,8 @@ changes=False marks an operation that only reads.)pbdoc");
 
             if (threading && !requested.threading)
                 requested.threading = true;
-            requested.tools = requested.tools || tools;
+            if (tools)
+                requested.tools = true;
         },
         py::arg("fs_read") = std::vector<std::string>{},
         py::arg("fs_readwrite") = std::vector<std::string>{},
@@ -837,30 +846,62 @@ changes=False marks an operation that only reads.)pbdoc");
         py::arg("process") = std::vector<std::string>{},
         py::arg("threading") = false,
         py::arg("network") = std::vector<std::string>{},
+        py::arg("fs_create") = std::vector<std::string>{},
+        py::arg("fs_delete") = std::vector<std::string>{},
+        // Last, so a call that passes the earlier arguments by position keeps its meaning.
         py::arg("tools") = false,
         R"pbdoc(Request permissions while OrcaSlicer loads your module.
 
 Each bucket takes the target strings the plugin expects the corresponding audit event to
 report: filesystem paths for fs_read and fs_readwrite, URLs for network_http, socket addresses
-for network_socket, and commands for process. threading=True requests permission to start
-threads. Targets already granted to the plugin are not asked for again.
+for network_socket, and executables or command names for process. threading=True requests
+permission to start threads. Targets already granted to the plugin are not asked for again.
 
-tools=True asks, on its own, for permission to call OrcaSlicer's tools through orca.host.tools,
-with what an AI agent can do; when it is refused the plugin still loads and its tool calls fail.
+fs_create and fs_delete take folders rather than files. A literal folder entry grants creating
+or deleting entries directly inside that folder, not inside its subfolders. An entry ending in
+"/*" is a tree grant: it grants the same for that folder and for every folder below it, at any
+depth, for example "/path/to/folder/*". A tree rooted at a filesystem, drive, or network share
+root, such as "/*", "C:\\*", or a UNC share root, covers that entire filesystem, drive, or
+network share. A relative folder or tree root is
+resolved against the working directory when the request is made. Pass "*" on its own for
+unrestricted create or delete access; a "*" mixed with other entries is rejected, and a "*"
+anywhere other than the final /* of a folder tree is rejected. At runtime, approving a create or
+delete prompt stores the parent folder of the approved target as a direct grant, and the prompt
+lists that canonical folder; a parent folder whose own name contains "*" is refused rather than
+stored. On the main thread the operation then proceeds; a request raised on a worker thread
+denies the current operation, so the plugin has to retry it after approval.
+
+A recursive delete (shutil.rmtree) is a subtree operation. A literal folder grant is not
+enough, even when it names the target folder or its parent. A saved fs_delete tree grant covers
+the entries inside its root; deleting the root folder itself is covered only when the folder
+containing that root is also granted. Otherwise the user is asked for one-time consent for the
+canonical target subtree before the walk starts. That consent is never saved, covers only that
+operation, and a prompt that has to be posted to a worker thread applies to one matching retry
+within its short lifetime. Nested deletes inside the approved subtree proceed without another
+prompt; denied paths stay blocked. A permission edit, revocation, or reinstall discards any
+pending recursive-delete consent, so an old prompt cannot grant access to the reinstalled code.
 
 A filesystem target may end in "/*" to grant a whole directory tree, for example
 "/path/to/folder/*". That covers the folder itself and every path beneath it, at any depth.
 "*" is the only wildcard and is recognized only as the final path component; a "*" anywhere
-else in a target is an ordinary character. Wildcards apply to fs_read and fs_readwrite only,
-and a grant in one of those buckets never authorizes the other direction. Tree grants are
-matched on canonical paths, so a symlink below the granted folder does not extend the grant
-outside it. Paths the host denies by name or keyword stay denied even when a wildcard covers
-them.
+else in a target is an ordinary character. Tree grants apply to fs_read, fs_readwrite,
+fs_create and fs_delete, and a grant in one bucket never authorizes another direction. For
+fs_delete, the tree covers deleting entries inside the folder and below, not deleting the
+folder root itself; that removal needs the parent folder granted. Tree
+grants are matched on canonical paths, so a symlink below the granted folder does not extend
+the grant outside it. Paths the host denies by name or keyword stay denied even when a
+wildcard covers them.
 
 `network` also lists http(s) URLs, but each is reduced to its scheme and host, so one grant covers
 every path, query and port on that host and also authorizes raw socket events for it. The host
 presents one request to the user after register_capabilities() returns and before any capability
-instance is created. Denying the request aborts the plugin load.)pbdoc");
+instance is created. Denying the request aborts the plugin load.
+
+tools=True asks to call OrcaSlicer's tools through orca.host.tools, as an AI agent calls them: change
+the project, presets and files, work in the window and answer its dialogs, permission requests
+included. A plugin that calls the tools without this grant is asked at that call (unless its
+install state exists but cannot be read), which raises orca.host.tools.ToolError with
+details["code"] == "tools_not_allowed"; a Yes lets its next call through.)pbdoc");
 
     m.def("plugin", [](py::object cls) {
         if (g_active_plugin_key.empty())
@@ -975,6 +1016,7 @@ void install_python_thread_audit_shim()
                         } ended{nullptr, PyThread_get_thread_ident()};
                         if (run) {
                             bound.emplace(run, PythonRunThread::Started);
+                            run->allow_folder_reads();
                             run->thread_started(ended.ident, waited);
                             ended.scope = run.get();
                         }

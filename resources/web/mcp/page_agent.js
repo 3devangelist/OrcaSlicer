@@ -1,5 +1,5 @@
-// The MCP server's agent inside a web page: lists the page as ui_snapshot shows it and acts on its
-// elements for ui_click, ui_input, ui_key, ui_mouse and dialog_respond. OrcaSlicer injects it on
+// The MCP server's agent inside a web page: lists the page as widget_list shows it and acts on its
+// elements for widget_click, widget_set_value, keyboard_press, mouse_gesture and dialog_answer. OrcaSlicer injects it on
 // demand into any of its web views (src/slic3r/GUI/Mcp/WebPages.cpp), so no page or host includes
 // it. It runs as the body of `function (V, SRC)`, V the version OrcaSlicer stamps it with and SRC
 // this source, which it hands to the plugin configuration frames it relays to, and installs
@@ -175,7 +175,7 @@ function jqueryHandles(el) {
 
 function isFrame(el) { return el.localName === 'iframe' || el.localName === 'frame'; }
 
-// The kind ui_snapshot lists an element as, in the vocabulary of wx widgets, or '' when it is only a
+// The kind widget_list lists an element as, in the vocabulary of wx widgets, or '' when it is only a
 // container. `pointerAbove` says whether its parent already shows the pointer cursor or is a listed
 // button or link, so a clickable element counts once, not with every child inside it.
 function kindOf(el, st, pointerAbove) {
@@ -483,7 +483,7 @@ function topRect(el) {
 
 // ---- the walk ------------------------------------------------------------------------------
 
-// Visits the page as ui_snapshot lists it: visit(el, info, depth) for each listed element and
+// Visits the page as widget_list lists it: visit(el, info, depth) for each listed element and
 // text(text, depth, block) for each run of text outside one. Hidden subtrees are left out; open
 // shadow roots are walked through their slots and same-origin frames entered.
 function walkPage(visit, text) {
@@ -1050,7 +1050,7 @@ function aimAt(el, dx, dy, hitTest) {
   // What a press lands on must be the element; a move or release may be anywhere (a drag's).
   if (hitTest && ((dx !== undefined && (dx < 0 || dx > r.width)) || (dy !== undefined && (dy < 0 || dy > r.height))))
     fail('point', 'The point x, y is outside the element: they count from its top left, within the width and height ' +
-         'ui_snapshot lists for it');
+         'widget_list lists for it');
   var at = {x: dx === undefined ? r.left + r.width / 2 : r.left + dx, y: dy === undefined ? r.top + r.height / 2 : r.top + dy};
   if (hitTest) {
     var root = el.getRootNode ? el.getRootNode() : el.ownerDocument;
@@ -1098,6 +1098,23 @@ function fire(el, type, init) {
   init.cancelable = type !== 'input' && type !== 'change';
   init.composed = true;
   return el.dispatchEvent(new Ctor(type, init));
+}
+
+// Ends an edit as a person leaving the field does. A page whose window is not in front gets no focus events, so
+// blur() fires nothing there; the field's blur and focusout are then sent by hand, so a page that commits on them
+// (a colour picker that writes its hex out in full) still sees the edit end.
+function leave(el) {
+  var left = false;
+  var seen = function () { left = true; };
+  el.addEventListener('blur', seen, true);
+  el.blur();
+  el.removeEventListener('blur', seen, true);
+  if (left)
+    return;
+  var view = viewOf(el);
+  var Ctor = view.FocusEvent || view.Event;
+  el.dispatchEvent(new Ctor('blur', {bubbles: false, composed: true}));
+  el.dispatchEvent(new Ctor('focusout', {bubbles: true, composed: true}));
 }
 
 function setNative(el, value) {
@@ -1166,7 +1183,7 @@ function setValue(el, info, value, submit) {
     fire(target, 'input');
     fire(target, 'change');
     if (submit)
-      target.blur();
+      leave(target);
     return;
   }
   if (tag === 'input' || tag === 'textarea') {
@@ -1180,7 +1197,7 @@ function setValue(el, info, value, submit) {
     fire(target, 'input', {inputType: 'insertText', data: text});
     fire(target, 'change');
     if (submit)
-      target.blur();
+      leave(target);
     return;
   }
   if (target.isContentEditable) {
@@ -1201,7 +1218,7 @@ function setValue(el, info, value, submit) {
       fire(target, 'input', {inputType: 'insertText', data: t});
     }
     if (submit)
-      target.blur();
+      leave(target);
     return;
   }
   fail('refused', 'This ' + kind + ' is not a form control; click or drag it instead');
@@ -1766,7 +1783,7 @@ var CHANGES_MAX = 20;
 var WATCHES_MAX = 16;
 var watches = {}; // outlines taken before actions, by the tools' id for the action: {at, lines}
 
-// The page as ui_snapshot lists it, a line per element (kind, label, value, state and notes) and per
+// The page as widget_list lists it, a line per element (kind, label, value, state and notes) and per
 // run of text, and the configuration frames, whose agents outline their own pages.
 function outline() {
   var lines = [];
@@ -1885,10 +1902,10 @@ function changes(req) {
 
 function element(req) {
   if (req.doc !== docToken)
-    fail('stale', 'The page changed (it navigated or reloaded); take a new ui_snapshot');
+    fail('stale', 'The page changed (it navigated or reloaded); call widget_list again');
   var el = byKey.get(req.k);
   if (!el || !el.isConnected)
-    fail('stale', 'The element is gone from the page; take a new ui_snapshot');
+    fail('stale', 'The element is gone from the page; call widget_list again');
   return el;
 }
 
@@ -1917,7 +1934,7 @@ function forward(req) {
   var parts = String(req.k).split('/');
   var frame = byKey.get(Number(parts[0]));
   if (!frame || !frame.isConnected || !relayFrame(frame))
-    fail('stale', 'The element\'s frame is gone; take a new ui_snapshot');
+    fail('stale', 'The element\'s frame is gone; call widget_list again');
   var inner = {};
   for (var p in req)
     inner[p] = req[p];
@@ -1948,7 +1965,7 @@ function release(req) {
 function act(req) {
   if (typeof req.k === 'string' && req.k.indexOf('/') > 0) {
     if (req.doc !== docToken)
-      fail('stale', 'The page changed (it navigated or reloaded); take a new ui_snapshot');
+      fail('stale', 'The page changed (it navigated or reloaded); call widget_list again');
     watch(req);
     return forward(req);
   }
@@ -1956,7 +1973,7 @@ function act(req) {
   var el = req.k ? element(req) : null;
   if (req.action === 'key') {
     if (el && hiddenFromView(el))
-      fail('hidden', 'The element is not shown; take a new ui_snapshot');
+      fail('hidden', 'The element is not shown; call widget_list again');
     // A disabled control (its fieldset's included) takes no focus, so keys would go elsewhere.
     if (el) {
       var keyed = infoOf(el);
@@ -1993,7 +2010,7 @@ function act(req) {
   if (!el)
     fail('target', 'No element');
   if (hiddenFromView(el))
-    fail('hidden', 'The element is not shown; take a new ui_snapshot');
+    fail('hidden', 'The element is not shown; call widget_list again');
   var info = infoOf(el);
   if (disabledOf(info.control || el, info.st))
     fail('disabled', 'The ' + info.kind + ' "' + clip(info.label, 40) + '" is disabled');
@@ -2037,7 +2054,7 @@ function press(req) {
 
 function evalScript(req) {
   if (typeof req.k === 'string')
-    fail('relayed', 'The element is in a plugin configuration frame, which webview_eval does not reach; use the ui_* tools');
+    fail('relayed', 'The element is in a plugin configuration frame, which webview_run_javascript does not reach; use widget_click, widget_set_value and keyboard_press');
   var el = req.k ? element(req) : undefined;
   // A page whose Content-Security-Policy forbids eval refuses to build the runner, before any of the
   // script runs; the agent itself, installed as inline code, still works there.
@@ -2045,7 +2062,7 @@ function evalScript(req) {
   try {
     run = new Function('el', 'return eval(arguments[1]);');
   } catch (e) {
-    fail('csp', 'This page\'s Content-Security-Policy forbids eval, which webview_eval runs scripts with; the ui_* tools ' +
+    fail('csp', 'This page\'s Content-Security-Policy forbids eval, which webview_run_javascript runs scripts with; widget_click, widget_set_value and keyboard_press ' +
          'still work on it');
   }
   var res = run(el, String(req.script));

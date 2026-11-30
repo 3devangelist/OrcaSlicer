@@ -3,9 +3,9 @@
 
 #include "McpOptions.hpp"
 #include "McpProtocol.hpp"
-#include "McpService.hpp"
-#include "McpTypes.hpp"
 #include "libslic3r/Utils.hpp"
+#include "slic3r/GUI/CommandCatalog.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 #include "libslic3r_version.h"
 
 #include <boost/asio/connect.hpp>
@@ -28,9 +28,11 @@
 #include <boost/nowide/iostream.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <utility>
 #include <vector>
@@ -48,6 +50,7 @@
 #include <windows.h>
 #else
 #include <csignal>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/types.h>
@@ -153,7 +156,7 @@ std::optional<std::pair<int, std::string>> post(const Endpoint& e, const std::st
     if (sent != nullptr)
         *sent = false;
     // Deadlines only apply to Beast's asynchronous operations, so each step runs as one on a
-    // private io_context. A tool replies within its budget (45 s) and `wait` within 50 s.
+    // private io_context. A tool replies within its budget (45 s) and `app_wait` within 50 s.
     try {
         net::io_context                   ioc;
         boost::beast::tcp_stream          stream(ioc);
@@ -246,10 +249,15 @@ bool launch_app(const std::string& exe, const std::string& datadir, int port)
     if (pid == 0) {
         setsid();
         // The GUI must not inherit the MCP stdio pipes, stderr included: it outlives the bridge, and
-        // would keep the client's pipe open and write into it once the client has gone.
-        std::freopen("/dev/null", "r", stdin);
-        std::freopen("/dev/null", "w", stdout);
-        std::freopen("/dev/null", "w", stderr);
+        // would keep the client's pipe open and write into it once the client has gone. Without
+        // /dev/null to put in their place it does not start, which the parent reports as a failed launch.
+        const int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd < 0)
+            _exit(127);
+        for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd)
+            dup2(null_fd, fd);
+        if (null_fd > STDERR_FILENO)
+            close(null_fd);
         std::vector<std::string> args{exe, "--mcp"};
         if (!datadir.empty()) {
             args.push_back("--datadir");
@@ -302,15 +310,18 @@ std::string string_member(const json& obj, const char* key)
 // The reply this build's server would give to `line`, for any request but tools/call: the other
 // methods only read the tool catalog and the server's details, and the server keeps no session, so
 // the reply is the same whether or not OrcaSlicer runs.
-PostReply answer_offline(const std::string& line, const std::map<std::string, std::string>& headers)
+PostReply answer_offline(const std::string& line, const std::map<std::string, std::string>& headers,
+                         const std::function<const CommandCatalog&()>& catalog)
 {
     // A tool needs the app, so the bridge never brings a tools/call here.
     struct NoApp final : ToolCaller
     {
-        ToolResult call(const ToolDef&, const json&) override { return ToolResult::error("OrcaSlicer is not running."); }
+        ToolResult call(const NativeCommand&, const json&, const json&) override { return ToolResult::error("OrcaSlicer is not running."); }
     };
     static NoApp       caller;
-    static McpProtocol protocol(McpService::offline_catalog(), caller, McpService::server_info());
+    // Made on the first request answered here, the only time `catalog` is called: this process never starts
+    // the GUI, so the catalog may be built on that call.
+    static McpProtocol protocol(catalog(), caller, server_info());
     auto header = [&headers](const char* name) {
         const auto it = headers.find(name);
         return it == headers.end() ? std::string() : it->second;
@@ -353,7 +364,49 @@ std::map<std::string, std::string> bridge_headers(const json& message, const std
     return h;
 }
 
-int run_stdio_bridge(int argc, char** argv)
+namespace {
+
+// Whether a tools/call reply says app_wait's condition held: its structured content, or the JSON of its text.
+bool wait_satisfied(const json& reply)
+{
+    if (!reply.is_object() || !reply.contains("result") || !reply["result"].is_object())
+        return false;
+    const json& result = reply["result"];
+    if (result.value("isError", false))
+        return false;
+    if (result.contains("structuredContent") && result["structuredContent"].is_object())
+        return result["structuredContent"].value("satisfied", false);
+    for (const json& block : result.value("content", json::array()))
+        if (block.is_object() && block.value("type", "") == "text") {
+            const json data = json::parse(block.value("text", ""), nullptr, false);
+            return data.is_object() && data.value("satisfied", false);
+        }
+    return false;
+}
+
+// Waits until the app on `e` is ready, or `limit` passes. An app the bridge started serves its endpoint before its
+// main window is built, and a call that needs the UI thread is refused until then ("The UI thread is busy"), so the
+// first call is forwarded once app_wait says it is ready, as orca_mcp.py launch waits.
+void wait_ready(const Endpoint& e, const std::string& negotiated, std::chrono::seconds limit)
+{
+    const json        call{{"jsonrpc", "2.0"},
+                           {"id", "bridge-ready"},
+                           {"method", "tools/call"},
+                           {"params", {{"name", "app_wait"}, {"arguments", {{"for", "ready"}, {"timeout_s", 10}}}}}};
+    const std::string body  = call.dump();
+    const auto        until = std::chrono::steady_clock::now() + limit;
+    while (std::chrono::steady_clock::now() < until) {
+        const auto reply = post(e, body, bridge_headers(call, negotiated));
+        if (reply && reply->first == 200 && wait_satisfied(json::parse(reply->second, nullptr, false)))
+            return;
+        if (!reply || reply->first != 200)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
+} // namespace
+
+int run_stdio_bridge(int argc, char** argv, const std::function<const CommandCatalog&()>& catalog)
 {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
@@ -397,6 +450,7 @@ int run_stdio_bridge(int argc, char** argv)
     // started only when the agent calls a tool.
     std::optional<Endpoint> endpoint = resolve();
     std::string             failure;
+    std::string             negotiated;
     const std::string       exe = self_executable(argv);
     // Finds the running instance or, when none answers, starts OrcaSlicer and waits for its server.
     // A start that failed is not tried again, so a stuck or refused start never makes every tool call
@@ -419,10 +473,12 @@ int run_stdio_bridge(int argc, char** argv)
             }
         if (!endpoint && failure.empty())
             failure = "OrcaSlicer did not start its MCP server within 60 seconds.";
+        // An app still not ready after the wait gets the call anyway, which then says what holds it.
+        if (endpoint)
+            wait_ready(*endpoint, negotiated, std::chrono::seconds(120));
         return endpoint.has_value();
     };
 
-    std::string negotiated;
     std::string line;
     while (std::getline(boost::nowide::cin, line)) {
         if (!line.empty() && line.back() == '\r')
@@ -460,7 +516,7 @@ int run_stdio_bridge(int argc, char** argv)
         }
         if (!endpoint) {
             if (!needs_app) {
-                const PostReply offline = answer_offline(line, headers);
+                const PostReply offline = answer_offline(line, headers, catalog);
                 reply                   = std::make_pair(offline.status, offline.body);
             } else if (connect())
                 reply = post(*endpoint, line, headers, &sent);
@@ -477,7 +533,8 @@ int run_stdio_bridge(int argc, char** argv)
                     endpoint = fresh;
             if (is_request)
                 write_line(error_reply(msg["id"], -32603,
-                                       sent ? "OrcaSlicer did not reply; the call may have run. Check with get_state before repeating it."
+                                       sent ? "OrcaSlicer did not reply; the call may have run. Check with app_state before "
+                                              "repeating it."
                                             : "OrcaSlicer's MCP server is not reachable.")
                                .dump());
             continue;

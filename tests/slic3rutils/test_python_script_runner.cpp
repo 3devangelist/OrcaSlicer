@@ -9,6 +9,7 @@
 #include <slic3r/plugin/PythonInterpreter.hpp>
 #include <slic3r/plugin/PythonRunScope.hpp>
 #include <slic3r/plugin/PythonScriptRunner.hpp>
+#include <slic3r/plugin/PythonSession.hpp>
 #include <slic3r/plugin/host/PluginHostTools.hpp>
 #include <slic3r/plugin/host/PluginHostUi.hpp>
 #include <slic3r/plugin/PluginOperations.hpp>
@@ -43,29 +44,34 @@
 
 using namespace Slic3r;
 using Catch::Matchers::ContainsSubstring;
+using Catch::Matchers::EndsWith;
 using nlohmann::json;
 namespace py = pybind11;
 
 namespace {
 
-// The production interpreter, as the app brings it up, with a data folder of its own. No permission
-// prompt may show: one would mean the identity was judged as a plugin's.
+// The production interpreter, as the app brings it up, with a data folder of its own. Scripts run
+// unrestricted unless the test says otherwise: what the runner's tests do (threads, pools, files anywhere)
+// needs it. No permission prompt may show for a script either way: nothing is ever asked for one.
 struct RunnerHarness
 {
     ScopedDataDir            data{"python-script-runner"};
     bool                     initialized = PluginManager::instance().initialize();
     std::vector<std::string> prompts;
 
-    RunnerHarness()
+    explicit RunnerHarness(bool unrestricted = true)
     {
-        PluginAuditManager::set_permission_prompt_for_testing([this](const std::string& event, const std::vector<std::string>&) {
-            prompts.push_back(event);
-            return false;
-        });
+        PluginAuditManager::instance().set_scripts_unrestricted(unrestricted);
+        PluginAuditManager::set_permission_prompt_for_testing(
+            [this](const std::string& event, const std::vector<std::string>&, const std::vector<PluginAuditManager::PermissionPromptEntry>&) {
+                prompts.push_back(event);
+                return false;
+            });
     }
     ~RunnerHarness()
     {
         PluginAuditManager::set_permission_prompt_for_testing(nullptr);
+        PluginAuditManager::instance().set_scripts_unrestricted(false);
         PluginManager::instance().shutdown();
     }
 };
@@ -230,7 +236,7 @@ TEST_CASE("code run from a file sees the file's path as __file__, and code under
     REQUIRE(from_file.status == "finished");
     CHECK(from_file.result == json{{"file", path}, {"name", "__main__"}});
 
-    const PythonRunOutcome from_name = run_file("<run_python>", code);
+    const PythonRunOutcome from_name = run_file("<script_run>", code);
     REQUIRE(from_name.status == "finished");
     CHECK(from_name.result["file"].is_null());
 }
@@ -595,7 +601,7 @@ TEST_CASE("a script that raises reports the exception and its traceback", "[Pyth
     const PythonRunOutcome out = run("print('before')\nraise ValueError('x')");
     CHECK(out.status == "raised");
     CHECK(out.message == "ValueError: x");
-    CHECK_THAT(out.traceback, ContainsSubstring("<run_python>"));
+    CHECK_THAT(out.traceback, ContainsSubstring("<script_run>"));
     CHECK_THAT(out.traceback, ContainsSubstring("ValueError: x"));
     CHECK(out.output == "before\n");
 
@@ -646,7 +652,7 @@ TEST_CASE("a script that never returns is cancelled, or stopped at its budget", 
     CHECK(run("result = 5").result == 5);
 }
 
-TEST_CASE("an agent's script may touch any file but the categorically denied ones, without prompts", "[PythonScript][Python]")
+TEST_CASE("an unrestricted script may touch any file but the categorically denied ones, without prompts", "[PythonScript][Python]")
 {
     RunnerHarness harness;
     if (!harness.initialized)
@@ -668,9 +674,61 @@ TEST_CASE("an agent's script may touch any file but the categorically denied one
     CHECK(PluginAuditManager::instance().current_plugin().empty());
 }
 
+TEST_CASE("a restricted script is denied what a plugin would be asked for, without prompts", "[PythonScript][Python]")
+{
+    RunnerHarness harness(/*unrestricted=*/false);
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    ScopedTemporaryDir     outside("orca-python-script-restricted");
+    const std::string      file    = (outside.path() / "note.txt").generic_string();
+    const PythonRunOutcome refused = run("open(args['file'], 'w')", json{{"file", file}});
+    CHECK(refused.status == "raised");
+    CHECK_THAT(refused.message, ContainsSubstring("PermissionError"));
+    // The error says where the restriction is lifted.
+    CHECK_THAT(refused.message, ContainsSubstring("Preferences"));
+    CHECK_FALSE(boost::filesystem::exists(file));
+
+    const PythonRunOutcome thread = run("import threading\nthreading.Thread(target=print).start()");
+    CHECK(thread.status == "raised");
+    CHECK_THAT(thread.message, ContainsSubstring("PermissionError"));
+
+    // OrcaSlicer's own data folder is open to it, as it is to a plugin. install_hook() granted the folder of the
+    // test that first started Python, so this test's folder is granted here.
+    PluginAuditManager::instance().add_global_allowed_root(harness.data.dir);
+    const std::string      inside = (harness.data.dir / "note.txt").generic_string();
+    const PythonRunOutcome wrote  = run("open(args['file'], 'w').write('x')\nresult = open(args['file']).read()", json{{"file", inside}});
+    CHECK(wrote.status == "finished");
+    CHECK(wrote.result == "x");
+
+    CHECK(harness.prompts.empty());
+}
+
+TEST_CASE("a restricted script's file run reads its own folder and writes nothing there", "[PythonScript][Python]")
+{
+    RunnerHarness harness(/*unrestricted=*/false);
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    MacroDir macros;
+    macros.write("helper.py", "VALUE = 7\n");
+    const std::string      reads = "import helper\nresult = [helper.VALUE, 'helper' in open(__file__).read()]\n";
+    const PythonRunOutcome read  = run_file(macros.write("reads.py", reads), reads);
+    CHECK(read.status == "finished");
+    CHECK(read.result == json::array({7, true}));
+
+    const std::string      writes  = "import os\nopen(os.path.join(os.path.dirname(__file__), 'out.txt'), 'w')\n";
+    const PythonRunOutcome refused = run_file(macros.write("writes.py", writes), writes);
+    CHECK(refused.status == "raised");
+    CHECK_THAT(refused.message, ContainsSubstring("PermissionError"));
+    CHECK_FALSE(boost::filesystem::exists(macros.dir / "out.txt"));
+
+    CHECK(harness.prompts.empty());
+}
+
 namespace {
 
-// Answers tool calls as the MCP core would for a run: get_state and run_script succeed, anything else is
+// Answers tool calls as the MCP core would for a run: app_state and replay_run succeed, anything else is
 // an error.
 struct FakeBridge : ToolBridge
 {
@@ -700,11 +758,11 @@ struct FakeBridge : ToolBridge
         if (hook)
             if (std::optional<json> answer = hook(tool, args))
                 return *answer;
-        if (tool == "get_state")
+        if (tool == "app_state")
             return json{{"ready", true}, {"args", args}};
-        if (tool == "run_script")
+        if (tool == "replay_run")
             return json{{"passed", true}};
-        throw ToolCallError("Unknown tool: " + tool, json{{"did_you_mean", {"get_state"}}});
+        throw ToolCallError("Unknown tool: " + tool, json{{"did_you_mean", {"app_state"}}});
     }
 };
 
@@ -720,7 +778,7 @@ TEST_CASE("a script calls tools through its run's bridge, and an error result ra
     ScopedToolBridge       bound(bridge);
     const PythonRunOutcome out = run(R"PY(
 import orca
-state = orca.host.tools.call("get_state", {"verbose": True})
+state = orca.host.tools.call("app_state", {"verbose": True})
 try:
     orca.host.tools.call("no_such_tool")
     error = None
@@ -731,11 +789,11 @@ result = {"state": state, "error": error}
     REQUIRE(out.status == "finished");
     CHECK(out.result["state"] == json{{"ready", true}, {"args", {{"verbose", true}}}});
     CHECK(out.result["error"]["message"] == "Unknown tool: no_such_tool");
-    CHECK(out.result["error"]["details"] == json{{"did_you_mean", {"get_state"}}});
-    CHECK(bridge.calls == std::vector<std::string>{"get_state", "no_such_tool"});
+    CHECK(out.result["error"]["details"] == json{{"did_you_mean", {"app_state"}}});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state", "no_such_tool"});
 }
 
-TEST_CASE("a script hands run_script a script given as JSON text as it is, with its vars", "[PythonScript][Python]")
+TEST_CASE("a script hands replay_run a script given as JSON text as it is, with its vars", "[PythonScript][Python]")
 {
     RunnerHarness harness;
     if (!harness.initialized)
@@ -745,13 +803,13 @@ TEST_CASE("a script hands run_script a script given as JSON text as it is, with 
     ScopedToolBridge       bound(bridge);
     const PythonRunOutcome out = run(R"PY(
 import orca
-text = '{"orca_script": 1, "steps": []}  // replayed'
-result = orca.host.tools.run_script(text, {"part": "lid"})
+text = '{"orca_replay_version": "0.2.0", "steps": []}  // replayed'
+result = orca.host.tools.run_replay(text, {"part": "lid"})
 )PY");
     REQUIRE(out.status == "finished");
     CHECK(out.result == json{{"passed", true}});
-    CHECK(bridge.calls == std::vector<std::string>{"run_script"});
-    CHECK(bridge.last_args == json{{"script", R"({"orca_script": 1, "steps": []}  // replayed)"}, {"vars", {{"part", "lid"}}}});
+    CHECK(bridge.calls == std::vector<std::string>{"replay_run"});
+    CHECK(bridge.last_args == json{{"replay", R"({"orca_replay_version": "0.2.0", "steps": []}  // replayed)"}, {"vars", {{"part", "lid"}}}});
 }
 
 TEST_CASE("a run waits for the non-daemon threads it starts, which call tools through it", "[PythonScript][Python]")
@@ -763,10 +821,10 @@ TEST_CASE("a run waits for the non-daemon threads it starts, which call tools th
     FakeBridge             bridge;
     ScopedToolBridge       bound(bridge);
     const PythonRunOutcome out = run("import orca, threading, time\n"
-                                     "def work():\n    time.sleep(0.2)\n    orca.host.tools.call('get_state')\n"
+                                     "def work():\n    time.sleep(0.2)\n    orca.host.tools.call('app_state')\n"
                                      "threading.Thread(target=work).start()\n");
     CHECK(out.status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a run on a thread Python didn't start waits for the threads it starts", "[PythonScript][Python]")
@@ -781,12 +839,12 @@ TEST_CASE("a run on a thread Python didn't start waits for the threads it starts
     std::thread      job([&] {
         ScopedToolBridge bound(bridge);
         out = run("import orca, threading, time\n"
-                  "def work(orca=orca, time=time):\n    time.sleep(0.2)\n    orca.host.tools.call('get_state')\n"
+                  "def work(orca=orca, time=time):\n    time.sleep(0.2)\n    orca.host.tools.call('app_state')\n"
                   "threading.Thread(target=work).start()\n");
     });
     job.join();
     CHECK(out.status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a thread started just before the code returns is waited for", "[PythonScript][Python]")
@@ -797,8 +855,10 @@ TEST_CASE("a thread started just before the code returns is waited for", "[Pytho
 
     FakeBridge       bridge;
     ScopedToolBridge bound(bridge);
-    CHECK(run("import orca, threading\nthreading.Thread(target=lambda: orca.host.tools.call('get_state')).start()\n").status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(run("import orca, threading\n"
+              "threading.Thread(target=lambda: orca.host.tools.call('app_state')).start()\n")
+              .status == "finished");
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a thread started by another of the run's threads after the code returned is waited for", "[PythonScript][Python]")
@@ -810,11 +870,11 @@ TEST_CASE("a thread started by another of the run's threads after the code retur
     FakeBridge       bridge;
     ScopedToolBridge bound(bridge);
     CHECK(run("import orca, threading, time\n"
-              "def second():\n    time.sleep(0.3)\n    orca.host.tools.call('get_state')\n"
+              "def second():\n    time.sleep(0.3)\n    orca.host.tools.call('app_state')\n"
               "def first():\n    time.sleep(0.3)\n    threading.Thread(target=second).start()\n"
               "threading.Thread(target=first).start()\n")
               .status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a callback already running when the code returns is waited for, and the thread it starts too", "[PythonScript][Python]")
@@ -843,14 +903,14 @@ TEST_CASE("a callback already running when the code returns is waited for, and t
             if (!run_scope->callback_entering())
                 return;
             py_run("import orca, threading, time, _cb\n_cb.entered.set()\ntime.sleep(0.3)\n"
-                   "threading.Thread(target=lambda: orca.host.tools.call('get_state')).start()\n");
+                   "threading.Thread(target=lambda: orca.host.tools.call('app_state')).start()\n");
             run_scope->callback_left();
         });
     };
     const PythonRunOutcome out = run("import orca, _cb\norca.host.tools.call('capture_run')\n_cb.entered.wait(10)\n");
     callback.join();
     CHECK(out.status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"capture_run", "get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"capture_run", "app_state"});
 }
 
 TEST_CASE("a raw thread can't start a thread after its run has ended", "[PythonScript][Python]")
@@ -881,10 +941,10 @@ TEST_CASE("a script that exits with sys.exit(0) still waits for its threads", "[
     FakeBridge       bridge;
     ScopedToolBridge bound(bridge);
     CHECK(run("import orca, sys, threading, time\n"
-              "def work():\n    time.sleep(0.2)\n    orca.host.tools.call('get_state')\n"
+              "def work():\n    time.sleep(0.2)\n    orca.host.tools.call('app_state')\n"
               "threading.Thread(target=work).start()\nsys.exit(0)\n")
               .status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a daemon thread still running after its run is refused tool calls", "[PythonScript][Python]")
@@ -897,7 +957,7 @@ TEST_CASE("a daemon thread still running after its run is refused tool calls", "
     FakeBridge       bridge;
     ScopedToolBridge bound(bridge);
     REQUIRE(run("import orca, threading, _late\n"
-                "def work(orca=orca, late=_late):\n    late.go.wait(10)\n    try:\n        orca.host.tools.call('get_state')\n"
+                "def work(orca=orca, late=_late):\n    late.go.wait(10)\n    try:\n        orca.host.tools.call('app_state')\n"
                 "    except RuntimeError as e:\n        late.error = str(e)\n    late.done.set()\n"
                 "threading.Thread(target=work, daemon=True).start()\n")
                 .status == "finished");
@@ -913,7 +973,7 @@ TEST_CASE("a tool call in flight when the run ends finishes before the run does"
     if (!harness.initialized)
         SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
 
-    SharedModule shared("_late", {"in_call"});
+    SharedModule shared("_late", {"in_call", "done"});
     FakeBridge   bridge;
     bridge.hook = [&](const std::string&, const json&) -> std::optional<json> {
         shared.set("in_call");
@@ -923,10 +983,12 @@ TEST_CASE("a tool call in flight when the run ends finishes before the run does"
     ScopedToolBridge bound(bridge);
     const auto       start = std::chrono::steady_clock::now();
     REQUIRE(run("import orca, threading, _late\n"
-                "def work(orca=orca, late=_late):\n    late.result = orca.host.tools.call('get_state')\n"
+                "def work(orca=orca, late=_late):\n    late.result = orca.host.tools.call('app_state')\n    late.done.set()\n"
                 "threading.Thread(target=work, daemon=True).start()\n_late.in_call.wait(10)\n")
                 .status == "finished");
     CHECK(std::chrono::steady_clock::now() - start >= std::chrono::seconds(1));
+    // The run waits for the call, not for the daemon thread that made it, which keeps the result once it runs again.
+    REQUIRE(shared.wait("done", 5));
     CHECK(shared.get("result") == json{{"ready", true}});
 }
 
@@ -951,7 +1013,7 @@ TEST_CASE("a stop during the in-flight wait still ends the run as cancelled", "[
     int              stops = 0;
     PythonRunRequest request;
     request.code       = "import orca, threading, _late\n"
-                         "threading.Thread(target=lambda: orca.host.tools.call('get_state'), daemon=True).start()\n"
+                         "threading.Thread(target=lambda: orca.host.tools.call('app_state'), daemon=True).start()\n"
                          "_late.in_call.wait(10)\n";
     request.identity   = kScriptIdentityAgent;
     request.budget     = by_budget ? std::chrono::milliseconds(1000) : std::chrono::minutes(1);
@@ -989,13 +1051,13 @@ TEST_CASE("a task the run submits is waited for and runs inside the run", "[Pyth
                "pool = libpool_task.POOL\n";
     const std::string code = "import orca, time, _kept\n" + make +
                              "_kept.pool = pool\n"
-                             "def task():\n    time.sleep(0.3)\n    orca.host.tools.call('get_state')\n"
+                             "def task():\n    time.sleep(0.3)\n    orca.host.tools.call('app_state')\n"
                              "pool.submit(task)\n";
     FakeBridge             bridge;
     ScopedToolBridge       bound(bridge);
     const PythonRunOutcome out = run_file(macro.write("main.py", code), code, std::chrono::seconds(20));
     CHECK(out.status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
     CHECK(shared.get("pool._shutdown") == (where != "library"));
     if (where == "library") {
         CHECK(py_json("__import__('_kept').pool.submit(int, '3').result()") == 3);
@@ -1019,11 +1081,11 @@ TEST_CASE("a pool worker another run started runs this run's task inside this ru
     }
     {
         ScopedToolBridge bound(bridge_b);
-        REQUIRE(run("import orca, _kept\n_kept.pool.submit(lambda: orca.host.tools.call('get_state')).result()\n").status ==
+        REQUIRE(run("import orca, _kept\n_kept.pool.submit(lambda: orca.host.tools.call('app_state')).result()\n").status ==
                 "finished");
     }
     CHECK(bridge_a.calls.empty());
-    CHECK(bridge_b.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge_b.calls == std::vector<std::string>{"app_state"});
     py_run("import _kept\n_kept.pool.shutdown()\n");
 }
 
@@ -1112,11 +1174,11 @@ TEST_CASE("a task's done callbacks run inside the run that submitted it, and it 
         shared.set("release");
     });
     const PythonRunOutcome out = run("import orca, time, _cb\n"
-                                     "def cb(future):\n    time.sleep(0.3)\n    print('callback ran')\n    orca.host.tools.call('get_state')\n"
+                                     "def cb(future):\n    time.sleep(0.3)\n    print('callback ran')\n    orca.host.tools.call('app_state')\n"
                                      "_cb.pool.submit(_cb.release.wait, 10).add_done_callback(cb)\n");
     releaser.join();
     CHECK(out.status == "finished");
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
     CHECK_THAT(out.output, ContainsSubstring("callback ran"));
     py_run("import _cb\n_cb.pool.shutdown()\n");
 }
@@ -1209,12 +1271,12 @@ TEST_CASE("a pool's initializer runs inside the run that started its worker", "[
     FakeBridge             bridge;
     ScopedToolBridge       bound(bridge);
     const PythonRunOutcome out = run("import orca\nfrom concurrent.futures import ThreadPoolExecutor\n"
-                                     "def init():\n    print('init ran')\n    orca.host.tools.call('get_state')\n"
+                                     "def init():\n    print('init ran')\n    orca.host.tools.call('app_state')\n"
                                      "pool = ThreadPoolExecutor(1, initializer=init)\nresult = pool.submit(int, '5').result(10)\n");
     CHECK(out.status == "finished");
     CHECK(out.result == 5);
     CHECK_THAT(out.output, ContainsSubstring("init ran"));
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a pool's initializer in a plugin's run runs under the plugin's identity", "[PythonScript][Python]")
@@ -1224,7 +1286,8 @@ TEST_CASE("a pool's initializer in a plugin's run runs under the plugin's identi
         SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
 
     // The plugin may start its pool's thread: the test grants what it asks for.
-    PluginAuditManager::set_permission_prompt_for_testing([](const std::string&, const std::vector<std::string>&) { return true; });
+    PluginAuditManager::set_permission_prompt_for_testing(
+        [](const std::string&, const std::vector<std::string>&, const std::vector<PluginAuditManager::PermissionPromptEntry>&) { return true; });
     PythonRunRequest request;
     request.code     = "import orca\nfrom concurrent.futures import ThreadPoolExecutor\n"
                        "def init():\n    try:\n        orca.host.plugin.storage()\n    except RuntimeError as e:\n        print('storage:', e)\n"
@@ -1252,13 +1315,13 @@ TEST_CASE("a run waits for a pool's initializer whose task it cancelled", "[Pyth
     });
     const PythonRunOutcome out = run("import orca, _ini\nfrom concurrent.futures import ThreadPoolExecutor\n"
                                      "def init():\n    _ini.entered.set()\n    _ini.go.wait(10)\n    print('init done')\n"
-                                     "    orca.host.tools.call('get_state')\n"
+                                     "    orca.host.tools.call('app_state')\n"
                                      "pool = ThreadPoolExecutor(1, initializer=init)\nf = pool.submit(int)\n_ini.entered.wait(10)\n"
                                      "cancelled = f.cancel()\n");
     releaser.join();
     CHECK(out.status == "finished");
     CHECK_THAT(out.output, ContainsSubstring("init done"));
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
 }
 
 TEST_CASE("a thread of an ended run can't start a pool worker whose initializer would run outside it", "[PythonScript][Python]")
@@ -1412,9 +1475,9 @@ TEST_CASE("an untagged pool is still a pool to a run", "[PythonScript][Python]")
     FakeBridge       bridge;
     ScopedToolBridge bound(bridge);
     const auto       start = std::chrono::steady_clock::now();
-    CHECK(run("import orca, _kept\n_kept.pool.submit(lambda: orca.host.tools.call('get_state'))\n").status == "finished");
+    CHECK(run("import orca, _kept\n_kept.pool.submit(lambda: orca.host.tools.call('app_state'))\n").status == "finished");
     CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
-    CHECK(bridge.calls == std::vector<std::string>{"get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"app_state"});
     py_run("import _kept\n_kept.pool.shutdown()\n");
 }
 
@@ -1700,7 +1763,7 @@ TEST_CASE("a window callback of a run is refused tool calls", "[PythonScript][Py
     ScopedPythonRun in_run(scope, PythonRunThread::Callback);
     PythonGILState  gil;
     py::dict        ns;
-    py::exec("import orca\ntry:\n    orca.host.tools.call('get_state')\n    error = None\nexcept RuntimeError as e:\n    error = str(e)\n", ns);
+    py::exec("import orca\ntry:\n    orca.host.tools.call('app_state')\n    error = None\nexcept RuntimeError as e:\n    error = str(e)\n", ns);
     CHECK_THAT(ns["error"].cast<std::string>(), ContainsSubstring("window callbacks"));
     CHECK(bridge.calls.empty());
 }
@@ -1787,10 +1850,10 @@ import orca, threading, _cb
 def on_message(data):
     _cb.storage = orca.host.plugin.storage()
     try:
-        orca.host.tools.call("get_state")
+        orca.host.tools.call("app_state")
     except RuntimeError as e:
         _cb.refused = str(e)
-    worker = threading.Thread(target=lambda: orca.host.tools.call("get_state"))
+    worker = threading.Thread(target=lambda: orca.host.tools.call("app_state"))
     worker.start()
     worker.join()
     _cb.done.set()
@@ -1802,7 +1865,7 @@ _cb.done.wait(10)
     delivery.join();
     CHECK(utf8_path(shared.get("storage").get<std::string>()) == macro.dir);
     CHECK_THAT(shared.get("refused").get<std::string>(), ContainsSubstring("window callbacks"));
-    CHECK(bridge.calls == std::vector<std::string>{"take_callback", "get_state"});
+    CHECK(bridge.calls == std::vector<std::string>{"take_callback", "app_state"});
 }
 
 TEST_CASE("a run's callbacks do nothing and its threads open no UI once its UI is closed", "[PythonScript][Python]")
@@ -1896,7 +1959,7 @@ TEST_CASE("orca.host.tools refuses code that is neither a plugin nor a script", 
 
     // Code with no audit identity: a plugin window's callback today.
     PythonRunRequest request;
-    request.code     = "import orca\ntry:\n    orca.host.tools.call('get_state')\n    result = 'called'\nexcept RuntimeError as e:\n    result = str(e)";
+    request.code     = "import orca\ntry:\n    orca.host.tools.call('app_state')\n    result = 'called'\nexcept RuntimeError as e:\n    result = str(e)";
     request.identity = "";
     const PythonRunOutcome out = run_python_code(request);
     REQUIRE(out.status == "finished");
@@ -1996,7 +2059,8 @@ TEST_CASE("a plugin calls tools only from a thread that may wait for the UI thre
         return json{{"plugin", plugin}};
     });
     PythonRunRequest request;
-    request.code     = "import orca\ntry:\n    result = orca.host.tools.call('get_state')\nexcept RuntimeError as e:\n    result = str(e)";
+    request.code     = "import orca\ntry:\n    result = orca.host.tools.call('app_state')\n"
+                       "except RuntimeError as e:\n    result = str(e)";
     request.identity = "measure";
 
     // A thread that is no Script worker (a slicing hook's, a callback's) is refused before anything waits.
@@ -2011,7 +2075,7 @@ TEST_CASE("a plugin calls tools only from a thread that may wait for the UI thre
         REQUIRE(called.status == "finished");
         CHECK(called.result == json{{"plugin", "measure"}});
     }
-    CHECK(calls == std::vector<std::string>{"measure:get_state"});
+    CHECK(calls == std::vector<std::string>{"measure:app_state"});
     set_plugin_tool_caller({});
 }
 
@@ -2222,4 +2286,717 @@ TEST_CASE("without Python, a .py file is read only as strict UTF-8", "[PythonScr
     }
     std::string saved;
     CHECK_FALSE(encode_python_source("x = 1\n", "iso-8859-1", saved, error));
+}
+
+namespace {
+
+// A session hosted on a thread of its own, as the app hosts one on a job thread Python didn't start. The test's thread
+// submits work, reads the events and asserts; the host thread only hosts.
+struct HostedSession
+{
+    PythonSession     session;
+    std::thread       host;
+    std::atomic<bool> returned{false};
+
+    static PythonSessionRequest person_session(std::string filename = "<script_run>")
+    {
+        PythonSessionRequest request;
+        request.identity = kScriptIdentityPerson;
+        request.filename = std::move(filename);
+        return request;
+    }
+
+    explicit HostedSession(PythonSessionRequest request = person_session())
+    {
+        host = std::thread([this, request = std::move(request)] {
+            host_python_session(request, session);
+            returned = true;
+        });
+    }
+    ~HostedSession()
+    {
+        session.stop();
+        session.end();
+        if (host.joinable())
+            host.join();
+    }
+    HostedSession(const HostedSession&)            = delete;
+    HostedSession& operator=(const HostedSession&) = delete;
+};
+
+// The events of one piece of work, up to and including its Finished event.
+struct WorkEvents
+{
+    std::vector<PythonSessionEvent>   events;
+    std::optional<PythonSessionEvent> finished;
+
+    std::string output() const
+    {
+        std::string text;
+        for (const PythonSessionEvent& event : events)
+            if (event.kind == PythonSessionEvent::Kind::Output)
+                text += event.text;
+        return text;
+    }
+    // The Result events' JSON, in order.
+    std::vector<std::string> results() const
+    {
+        std::vector<std::string> texts;
+        for (const PythonSessionEvent& event : events)
+            if (event.kind == PythonSessionEvent::Kind::Result)
+                texts.push_back(event.text);
+        return texts;
+    }
+    // "cell N", "out <text>" (consecutive outputs merged), "result <json>" and "finished <status>", in order.
+    std::vector<std::string> sequence() const
+    {
+        std::vector<std::string> out;
+        for (const PythonSessionEvent& event : events) {
+            if (event.kind == PythonSessionEvent::Kind::Output) {
+                if (!out.empty() && out.back().rfind("out ", 0) == 0)
+                    out.back() += event.text;
+                else
+                    out.push_back("out " + event.text);
+            } else if (event.kind == PythonSessionEvent::Kind::Cell)
+                out.push_back("cell " + std::to_string(event.cell));
+            else if (event.kind == PythonSessionEvent::Kind::Result)
+                out.push_back("result " + event.text);
+            else
+                out.push_back("finished " + event.status);
+        }
+        return out;
+    }
+};
+
+// Polls the session's events until a Finished event or `seconds`.
+WorkEvents await_work(PythonSession& session, double seconds = 10)
+{
+    WorkEvents result;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (!result.finished && std::chrono::steady_clock::now() < deadline) {
+        for (PythonSessionEvent& event : session.take_events()) {
+            if (!result.finished && event.kind == PythonSessionEvent::Kind::Finished)
+                result.finished = event;
+            result.events.push_back(std::move(event));
+        }
+        if (!result.finished)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return result;
+}
+
+// What the session prints within `seconds`.
+std::string output_within(PythonSession& session, double seconds)
+{
+    std::string text;
+    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (const PythonSessionEvent& event : session.take_events())
+            if (event.kind == PythonSessionEvent::Kind::Output)
+                text += event.text;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return text;
+}
+
+bool eventually(const std::function<bool()>& condition, double seconds)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+PythonWork cell(std::string code, int first_line = 1, std::string source = {})
+{
+    PythonWork work;
+    work.kind       = PythonWork::Kind::Cell;
+    work.first_line = first_line;
+    work.source     = source.empty() ? code : std::move(source);
+    work.code       = std::move(code);
+    return work;
+}
+
+PythonWork console(std::string code)
+{
+    PythonWork work;
+    work.kind = PythonWork::Kind::Console;
+    work.code = std::move(code);
+    return work;
+}
+
+PythonWork file_work(std::string code, std::vector<int> cell_starts = {1})
+{
+    PythonWork work;
+    work.kind        = PythonWork::Kind::File;
+    work.source      = code;
+    work.code        = std::move(code);
+    work.cell_starts = std::move(cell_starts);
+    return work;
+}
+
+WorkEvents run_work(PythonSession& session, PythonWork work)
+{
+    REQUIRE(session.submit(std::move(work)));
+    WorkEvents result = await_work(session);
+    REQUIRE(result.finished);
+    return result;
+}
+
+constexpr const char* kTruncatedNote = "\n[output truncated at 256 KiB]\n";
+
+} // namespace
+
+TEST_CASE("a session keeps what each cell defined for the next one", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    CHECK(run_work(hosted.session, cell("x = 2")).finished->status == "finished");
+    CHECK(run_work(hosted.session, cell("y = x * 3")).finished->status == "finished");
+    const WorkEvents shown = run_work(hosted.session, console("y"));
+    CHECK(shown.output() == "6\n");
+    CHECK(shown.finished->status == "finished");
+    CHECK(shown.finished->variables == 2);
+}
+
+TEST_CASE("a cell ending in an expression shows its value, and so does a file run's cell, but not an agent's run", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    CHECK(run_work(hosted.session, cell("1 + 1")).output() == "2\n");
+    CHECK(run_work(hosted.session, cell("None")).output().empty());
+    const WorkEvents file = run_work(hosted.session, file_work("1 + 1"));
+    CHECK(file.finished->status == "finished");
+    CHECK(file.output() == "2\n");
+
+    const PythonRunOutcome agent = run_file("<script_run>", "1 + 1\n[1, 2]\n");
+    CHECK(agent.status == "finished");
+    CHECK(agent.output.empty());
+}
+
+TEST_CASE("a file run shows the result of each cell whose last statement is an expression", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession     hosted;
+    const std::string code = "x = 1\nx + 1\n"                                  // cell 0, lines 1-2
+                             "# %% two\nprint('b')\n{'a': [1, 2.5, True, None]}\n" // cell 1, lines 3-5
+                             "# %% three\nobjects = [1]\n"                       // cell 2, lines 6-7
+                             "# %% four\n'done'\nNone\n";                        // cell 3, lines 8-10
+    const WorkEvents  file = run_work(hosted.session, file_work(code, {1, 3, 6, 8}));
+    CHECK(file.sequence() == std::vector<std::string>{"cell 0", "out 2\n", "cell 1", "out b\n", "result {\"a\": [1, 2.5, true, null]}",
+                                                      "cell 2", "cell 3", "finished finished"});
+    // `_` is the last result shown, as after a cell.
+    CHECK(run_work(hosted.session, console("_ == {'a': [1, 2.5, True, None]}")).output() == "True\n");
+}
+
+TEST_CASE("a result comes as JSON only when JSON holds it as is", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    const WorkEvents json_result = run_work(hosted.session, cell("{'name': 'Benchy \\u00e9', 'sizes': [[1, 2], {}]}"));
+    CHECK(json_result.results() == std::vector<std::string>{"{\"name\": \"Benchy \xC3\xA9\", \"sizes\": [[1, 2], {}]}"});
+    CHECK(json_result.output().empty());
+    // A str key JSON would write for an int, a tuple it would write as a list, a float it can't write, a string UTF-8
+    // can't hold (a lone surrogate, as a key or a value), and anything that is not a dict or a list show as their repr.
+    for (const char* code : {"{1: 'a'}", "[(1, 2)]", "[float('nan')]", "{'path': '\\udcff'}", "{'\\udcff': 1}", "'text'", "3"}) {
+        const WorkEvents shown = run_work(hosted.session, cell(code));
+        CHECK(shown.results().empty());
+        CHECK(shown.output() == py_json(std::string("repr(") + code + ")").get<std::string>() + "\n");
+    }
+    // JSON past the output's allowance is printed instead, and cut as long output is.
+    const WorkEvents long_result = run_work(hosted.session, cell("list(range(100000))"));
+    CHECK(long_result.results().empty());
+    CHECK_THAT(long_result.output(), EndsWith(kTruncatedNote));
+}
+
+TEST_CASE("a file run shows its cells' results whatever the script does to __import__ and sys.modules", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession     hosted;
+    const std::string code = "import sys\ncapture = sys.modules.pop('_orca_run_capture')\n__import__ = None\n1 + 1\n";
+    const WorkEvents  file = run_work(hosted.session, file_work(code));
+    // The capture module goes back before anything checks, whatever the run did.
+    run_work(hosted.session, console("sys.modules['_orca_run_capture'] = capture"));
+    CHECK(file.finished->status == "finished");
+    CHECK(file.output() == "2\n");
+}
+
+TEST_CASE("a file run keeps its docstring and its tracebacks as the file's", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    // The docstring is the last statement of its cell.
+    const WorkEvents documented = run_work(hosted.session, file_work("'''The plate report.'''\n# %% two\nx = 1\n", {1, 2}));
+    CHECK(documented.output().empty());
+    CHECK(run_work(hosted.session, console("__doc__")).output() == "'The plate report.'\n");
+
+    const WorkEvents raised = run_work(hosted.session, file_work("x = 1\n# %% two\n1 / x\n1 / 0\n", {1, 3}));
+    CHECK(raised.finished->status == "raised");
+    CHECK(raised.finished->error_line == 4);
+    CHECK_THAT(raised.finished->traceback, ContainsSubstring("1 / 0"));
+    CHECK_THAT(raised.finished->traceback, !ContainsSubstring("show_result"));
+    CHECK_THAT(raised.finished->traceback, !ContainsSubstring("_orca_run_capture"));
+}
+
+TEST_CASE("a session's traceback quotes the editor's text and leaves other runs' tracebacks alone", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    MacroDir    macro;
+    std::string disk;
+    for (int line = 1; line <= 10; ++line)
+        disk += "print('disk line " + std::to_string(line) + "')\n";
+    const std::string path = macro.write("script.py", disk);
+    // What another run of the same file raises at line 5: its traceback quotes the file on disk.
+    const auto disk_run_quotes_disk = [&] {
+        const PythonRunOutcome other = run_file(path, "x = 1\n\n\n\nraise ValueError('y')\n");
+        CHECK(other.status == "raised");
+        CHECK_THAT(other.traceback, ContainsSubstring("disk line 5"));
+        CHECK_THAT(other.traceback, !ContainsSubstring("raise ValueError('x')"));
+    };
+
+    auto hosted = std::make_unique<HostedSession>(HostedSession::person_session(path));
+    const std::string source = "# editor 1\n# 2\n# %% cell\na = 1\nraise ValueError('x')\n";
+    const WorkEvents  raised = run_work(hosted->session, cell("a = 1\nraise ValueError('x')", 4, source));
+    CHECK(raised.finished->status == "raised");
+    CHECK(raised.finished->error_line == 5);
+    CHECK(raised.finished->executed);
+    CHECK_THAT(raised.finished->traceback, ContainsSubstring("line 5"));
+    CHECK_THAT(raised.finished->traceback, ContainsSubstring("raise ValueError('x')"));
+    CHECK_THAT(raised.finished->traceback, !ContainsSubstring("disk line"));
+
+    const WorkEvents syntax = run_work(hosted->session, cell("def f(:", 9, source));
+    CHECK(syntax.finished->status == "raised");
+    CHECK(syntax.finished->error_line == 9);
+    CHECK_FALSE(syntax.finished->executed);
+
+    const std::string chained_source = "def g():\n    raise KeyError('inner')\ntry:\n    g()\n"
+                                       "except KeyError as e:\n    raise ValueError('outer') from e\n";
+    const WorkEvents chained = run_work(hosted->session, cell(chained_source, 1, chained_source));
+    CHECK(chained.finished->status == "raised");
+    CHECK(chained.finished->error_line == 6);
+    CHECK_THAT(chained.finished->traceback, ContainsSubstring("raise KeyError('inner')"));
+    CHECK_THAT(chained.finished->traceback, ContainsSubstring("raise ValueError('outer') from e"));
+    CHECK_THAT(chained.finished->traceback, !ContainsSubstring("disk line"));
+
+    disk_run_quotes_disk();
+    hosted.reset();
+    disk_run_quotes_disk();
+}
+
+TEST_CASE("a file run reports each cell as it starts and stops where it fails", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession    hosted;
+    const WorkEvents file = run_work(hosted.session, file_work("print('a')\n# %% two\nprint('b')\n# %% three\nraise RuntimeError('c')\n", {1, 3, 5}));
+    CHECK(file.sequence() == std::vector<std::string>{"cell 0", "out a\n", "cell 1", "out b\n", "cell 2", "finished raised"});
+    CHECK(file.finished->error_line == 5);
+    CHECK(file.finished->cells_reported);
+    CHECK(py_json("sys.monitoring.get_tool(4)").is_null());
+}
+
+TEST_CASE("a file run sends no cell events while another owner holds the monitoring id", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    py_run("import sys\nsys.monitoring.use_tool_id(4, 'test')\n");
+    HostedSession    hosted;
+    const WorkEvents file = run_work(hosted.session, file_work("print('a')\n# %% two\nprint('b')\n# %% three\nraise RuntimeError('c')\n", {1, 3, 5}));
+    CHECK(file.sequence() == std::vector<std::string>{"out a\nb\n", "finished raised"});
+    CHECK(file.finished->error_line == 5);
+    CHECK_FALSE(file.finished->cells_reported);
+    CHECK(py_json("sys.monitoring.get_tool(4)") == "test");
+    py_run("import sys\nsys.monitoring.free_tool_id(4)\n");
+}
+
+TEST_CASE("a file run leaves the session able to start threads and tasks", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    CHECK(run_work(hosted.session, file_work("import threading\nt = threading.Thread(target=print, args=('x',))\nt.start()\nt.join()\n"))
+              .finished->status == "finished");
+    const WorkEvents later = run_work(hosted.session, cell("import threading\nfrom concurrent.futures import ThreadPoolExecutor\n"
+                                                           "t = threading.Thread(target=print, args=('t',))\nt.start()\nt.join()\n"
+                                                           "ThreadPoolExecutor(1).submit(lambda: 7).result()\n"));
+    CHECK(later.finished->status == "finished");
+    CHECK_THAT(later.output(), ContainsSubstring("7"));
+    CHECK_THAT(later.output(), ContainsSubstring("t"));
+}
+
+TEST_CASE("output arrives while the work is still running", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule  shared("_stream", {"go"});
+    HostedSession hosted;
+    REQUIRE(hosted.session.submit(cell("import _stream\nprint('a')\nok = _stream.go.wait(10)\n")));
+    std::string early;
+    CHECK(eventually(
+        [&] {
+            for (const PythonSessionEvent& event : hosted.session.take_events())
+                if (event.kind == PythonSessionEvent::Kind::Output)
+                    early += event.text;
+            return early == "a\n";
+        },
+        5));
+    CHECK(hosted.session.working());
+    shared.set("go");
+    const WorkEvents rest = await_work(hosted.session);
+    REQUIRE(rest.finished);
+    CHECK(rest.finished->status == "finished");
+}
+
+TEST_CASE("Stop interrupts the running cell and keeps the session", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    REQUIRE(run_work(hosted.session, cell("x = 1")).finished->status == "finished");
+    REQUIRE(hosted.session.submit(cell("while True:\n    pass\n")));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(hosted.session.working());
+    hosted.session.stop();
+    const WorkEvents stopped = await_work(hosted.session);
+    REQUIRE(stopped.finished);
+    CHECK(stopped.finished->status == "cancelled");
+    CHECK(run_work(hosted.session, cell("x + 1")).output() == "2\n");
+}
+
+TEST_CASE("Stop reaches a thread an earlier cell left running, and later cells start threads and tasks again",
+          "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    REQUIRE(run_work(hosted.session, cell("import threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n"
+                                          "def spin():\n    while True:\n        time.sleep(0.01)\n"
+                                          "threading.Thread(target=spin).start()\nex = ThreadPoolExecutor(1)\n"))
+                .finished->status == "finished");
+    CHECK(eventually([&] { return hosted.session.has_threads(); }, 2));
+    hosted.session.stop();
+    CHECK(eventually([&] { return !hosted.session.has_threads(); }, 5));
+    // What the stopped thread printed as it ended comes before the next cell.
+    output_within(hosted.session, 0.2);
+    CHECK(run_work(hosted.session, cell("ex.submit(lambda: 7).result()")).output() == "7\n");
+}
+
+TEST_CASE("a task queued when a cell is stopped never runs, and the next cell's tasks do", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule  shared("_queued", {"ran", "submitted"});
+    HostedSession hosted;
+    REQUIRE(hosted.session.submit(cell("import time, _queued\nfrom concurrent.futures import ThreadPoolExecutor\n"
+                                       "ex = ThreadPoolExecutor(1)\n"
+                                       "def spin():\n    while True:\n        time.sleep(0.01)\n"
+                                       "ex.submit(spin)\nsecond = ex.submit(_queued.ran.set)\n_queued.submitted.set()\n"
+                                       "while True:\n    time.sleep(0.01)\n")));
+    // The stop comes after both submits: a task submitted after a stop is the session's next work, which runs.
+    REQUIRE(shared.wait("submitted", 10));
+    hosted.session.stop();
+    const WorkEvents stopped = await_work(hosted.session);
+    REQUIRE(stopped.finished);
+    CHECK(stopped.finished->status == "cancelled");
+    CHECK(run_work(hosted.session, cell("ex.submit(lambda: 3).result()")).output() == "3\n");
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    CHECK(py_json("__import__('_queued').ran.is_set()") == false);
+    CHECK_THAT(run_work(hosted.session, console("str(second.exception(5))")).output(), ContainsSubstring("The task was stopped before it ran"));
+}
+
+TEST_CASE("ending a session whose thread ignores Stop returns within its five seconds", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule shared("_stubborn", {"quit"});
+    {
+        HostedSession hosted;
+        // The thread waits in C, where no interrupt lands, until the test lets it go; the atexit function loops until
+        // an interrupt ends it.
+        REQUIRE(run_work(hosted.session, cell("import atexit, threading, _stubborn\n"
+                                              "threading.Thread(target=_stubborn.quit.wait, args=(30,)).start()\n"
+                                              "def forever():\n    while True:\n        pass\n"
+                                              "atexit.register(forever)\n"))
+                    .finished->status == "finished");
+        hosted.session.stop();
+        const auto start = std::chrono::steady_clock::now();
+        hosted.session.end();
+        CHECK(eventually([&] { return hosted.returned.load(); }, 8));
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(8));
+        CHECK(hosted.session.ended());
+        shared.set("quit");
+    }
+}
+
+TEST_CASE("stopping an idle session as it ends interrupts an atexit function that never returns", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule shared("_spin", {"release"});
+    {
+        HostedSession hosted;
+        // No thread is left: the session is idle with nothing live when it ends, and only its teardown runs the loop.
+        REQUIRE(run_work(hosted.session, cell("import atexit, _spin\n"
+                                              "def spin():\n    while not _spin.release.is_set():\n        pass\n"
+                                              "atexit.register(spin)\n"))
+                    .finished->status == "finished");
+        REQUIRE_FALSE(hosted.session.has_threads());
+        const auto start = std::chrono::steady_clock::now();
+        hosted.session.end();
+        hosted.session.stop();
+        CHECK(eventually([&] { return hosted.returned.load(); }, 8));
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(8));
+        // Lets a teardown the stop never reached finish, so the session's thread can be joined.
+        shared.set("release");
+    }
+}
+
+TEST_CASE("a work starts only once the stop before it has finished cancelling the session's tool calls", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    // The watcher cancels a stop's tool calls outside its lock; this stop holds that step open until the test lets it go.
+    std::atomic<bool>    cancelling{false}, release{false}, cancelled{false}, second_saw_cancelled{false};
+    std::atomic<int>     works{0};
+    PythonSessionRequest request = HostedSession::person_session();
+    request.stop_calls           = [&] {
+        cancelling = true;
+        for (int i = 0; i < 1000 && !release; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        cancelled = true;
+    };
+    request.work_started = [&] {
+        if (++works == 2)
+            second_saw_cancelled = cancelled.load();
+    };
+    HostedSession hosted(request);
+    REQUIRE(hosted.session.submit(cell("import time\ntime.sleep(0.5)\n")));
+    REQUIRE(eventually([&] { return works.load() == 1; }, 5));
+    hosted.session.stop();
+    REQUIRE(eventually([&] { return cancelling.load(); }, 5));
+    REQUIRE(await_work(hosted.session).finished); // the sleep ends by itself; the stop's interrupt waits behind the cancel
+
+    REQUIRE(hosted.session.submit(cell("1")));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    release = true;
+    REQUIRE(await_work(hosted.session).finished);
+    CHECK(second_saw_cancelled);
+}
+
+TEST_CASE("a work starts only once every stop being applied has finished, its own and the watcher's", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    // The watcher applies the first stop and is held there; a second stop, asked while the session is idle with a thread
+    // left, is taken by the next work's own start, overlapping the first.
+    SharedModule         shared("_overlap", {"go"});
+    std::atomic<bool>    release{false}, first_done{false}, second_saw_first_done{false};
+    std::atomic<int>     calls{0}, works{0};
+    PythonSessionRequest request = HostedSession::person_session();
+    request.stop_calls           = [&] {
+        if (++calls != 1)
+            return;
+        for (int i = 0; i < 1000 && !release; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        first_done = true;
+    };
+    request.work_started = [&] {
+        if (++works == 2)
+            second_saw_first_done = first_done.load();
+    };
+    {
+        HostedSession hosted(request);
+        REQUIRE(hosted.session.submit(cell("import threading, time, _overlap\n"
+                                           "threading.Thread(target=_overlap.go.wait, args=(30,)).start()\n"
+                                           "time.sleep(0.5)\n")));
+        REQUIRE(eventually([&] { return works.load() == 1; }, 5));
+        hosted.session.stop();
+        REQUIRE(eventually([&] { return calls.load() == 1; }, 5));
+        REQUIRE(await_work(hosted.session).finished);
+        REQUIRE(hosted.session.has_threads());
+        hosted.session.stop(); // the watcher is held in the first stop: the second work's start takes this one
+        REQUIRE(hosted.session.submit(cell("1")));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        release = true;
+        REQUIRE(await_work(hosted.session).finished);
+        CHECK(calls.load() == 2);
+        CHECK(second_saw_first_done);
+        shared.set("go");
+    }
+}
+
+TEST_CASE("ending a session runs its atexit functions once, inside the session", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule  shared("_bye", {"done"});
+    HostedSession hosted;
+    REQUIRE(run_work(hosted.session, cell("import atexit, _bye\n_bye.count = 0\n"
+                                          "def bye():\n    _bye.count += 1\n    _bye.done.set()\n    print('bye')\n"
+                                          "atexit.register(bye)\n"))
+                .finished->status == "finished");
+    hosted.session.end();
+    REQUIRE(eventually([&] { return hosted.session.ended(); }, 10));
+    CHECK(shared.wait("done", 1));
+    CHECK(shared.get("count") == 1);
+    CHECK_THAT(output_within(hosted.session, 0.1), ContainsSubstring("bye"));
+}
+
+TEST_CASE("work hooks bracket each piece of work", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule         shared("_hooks", {"go"});
+    std::atomic<int>     started{0}, ended{0};
+    PythonSessionRequest request = HostedSession::person_session();
+    request.work_started         = [&] { ++started; };
+    request.work_ended           = [&] { ++ended; };
+    HostedSession hosted(request);
+    REQUIRE(hosted.session.submit(cell("import _hooks\nok = _hooks.go.wait(10)\n")));
+    CHECK(eventually([&] { return started.load() == 1; }, 5));
+    CHECK(ended.load() == 0);
+    shared.set("go");
+    REQUIRE(await_work(hosted.session).finished);
+    run_work(hosted.session, cell("1"));
+    CHECK(started.load() == 2);
+    CHECK(ended.load() == 2);
+}
+
+TEST_CASE("submit refuses work while work runs and after end", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule  shared("_busy", {"go"});
+    HostedSession hosted;
+    REQUIRE(hosted.session.submit(cell("import _busy\nok = _busy.go.wait(10)\n")));
+    CHECK_FALSE(hosted.session.submit(cell("1")));
+    shared.set("go");
+    REQUIRE(await_work(hosted.session).finished);
+    hosted.session.end();
+    CHECK_FALSE(hosted.session.submit(cell("1")));
+    REQUIRE(eventually([&] { return hosted.session.ended(); }, 10));
+    CHECK_FALSE(hosted.session.submit(cell("1")));
+}
+
+TEST_CASE("a file session imports from its folder in cells and evicts its helpers when it ends", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    MacroDir macro;
+    macro.write("session_helper.py", "v = 41\n");
+    HostedSession hosted(HostedSession::person_session(macro.write("main.py", "")));
+    CHECK(run_work(hosted.session, cell("import session_helper\nsession_helper.v")).output() == "41\n");
+    hosted.session.end();
+    REQUIRE(eventually([&] { return hosted.session.ended(); }, 10));
+    CHECK(py_json("'session_helper' in sys.modules") == false);
+}
+
+TEST_CASE("SystemExit(0) in a cell finishes it and keeps the session", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    HostedSession hosted;
+    CHECK(run_work(hosted.session, cell("raise SystemExit(0)")).finished->status == "finished");
+    CHECK(run_work(hosted.session, cell("1")).output() == "1\n");
+}
+
+TEST_CASE("a session's output past 256 KiB is cut with a note, in a work and between works, and the next work streams again",
+          "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    const std::size_t limit = 256 * 1024 + std::string(kTruncatedNote).size();
+    SharedModule      shared("_chatter", {"go", "done"});
+    HostedSession     hosted;
+    const std::string in_work = run_work(hosted.session, cell("print('x' * (300 * 1024))")).output();
+    CHECK(in_work.size() <= limit);
+    CHECK_THAT(in_work, ContainsSubstring("[output truncated at 256 KiB]"));
+
+    REQUIRE(run_work(hosted.session, cell("import threading, _chatter\n"
+                                          "def chatter():\n    _chatter.go.wait(10)\n    print('y' * (300 * 1024))\n    _chatter.done.set()\n"
+                                          "threading.Thread(target=chatter).start()\n"))
+                .finished->status == "finished");
+    shared.set("go");
+    REQUIRE(shared.wait("done", 10));
+    const std::string between = output_within(hosted.session, 0.5);
+    CHECK(between.size() <= limit);
+    CHECK_THAT(between, ContainsSubstring("[output truncated at 256 KiB]"));
+
+    CHECK(run_work(hosted.session, cell("print('ok')")).output() == "ok\n");
+}
+
+TEST_CASE("what a session's threads print after a work that used up its output still arrives", "[PythonScript][Python][PythonSession]")
+{
+    RunnerHarness harness;
+    if (!harness.initialized)
+        SKIP("Bundled Python interpreter unavailable: " + PythonInterpreter::instance().last_error());
+
+    SharedModule  shared("_after", {"go", "done"});
+    HostedSession hosted;
+    REQUIRE(run_work(hosted.session, cell("import threading, _after\n"
+                                          "def later():\n    _after.go.wait(10)\n    print('after the work')\n    _after.done.set()\n"
+                                          "threading.Thread(target=later).start()\n"
+                                          "print('x' * (300 * 1024))\n"))
+                .finished->status == "finished");
+    shared.set("go");
+    REQUIRE(shared.wait("done", 10));
+    CHECK_THAT(output_within(hosted.session, 0.5), ContainsSubstring("after the work"));
 }

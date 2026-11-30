@@ -7,6 +7,7 @@
 #include <vector>
 #include <array>
 #include <cstddef>
+#include <functional>
 
 #include <wx/bitmap.h>
 
@@ -42,6 +43,9 @@ struct SettingsFactory
     static wxBitmap                             get_category_bitmap(const std::string& category_name, bool menu_bmp = true);
     static Bundle                               get_bundle(const DynamicPrintConfig* config, bool is_object_settings, bool is_layer_settings = false);
     static std::vector<std::string>             get_options(bool is_part);
+    // get_options() for an FFF printer, which reads no printer: the region settings for a part or modifier, and the
+    // object settings too for an object.
+    static std::vector<std::string>             get_fff_options(bool is_part);
     // Options of this category are not offered to objects (is_object_settings) or to parts and
     // modifiers: internal options without a category, and per-feature filaments with one filament.
     static bool                                 is_improper_category(const std::string& category, int filaments_cnt, bool is_object_settings = true);
@@ -92,6 +96,7 @@ public:
     wxMenu* part_menu();
     wxMenu* text_part_menu();
     wxMenu* svg_part_menu();
+    wxMenu* painted_modifier_menu();
     wxMenu* instance_menu();
     wxMenu* layer_menu();
     wxMenu* multi_selection_menu();
@@ -130,6 +135,7 @@ private:
     MenuWithSeparators m_svg_part_menu;
     int                m_svg_props_marker;
     int                m_svg_project_marker;
+    MenuWithSeparators m_painted_modifier_menu;
     MenuWithSeparators m_sla_object_menu;
     MenuWithSeparators m_default_menu;
     MenuWithSeparators m_instance_menu;
@@ -163,6 +169,7 @@ private:
     //BBS: add bbl object menu
     void        create_extra_object_menu();
     void        create_bbl_part_menu();
+    void        create_painted_modifier_menu();
     void        create_bbl_assemble_object_menu();
     void        create_bbl_assemble_part_menu();
 
@@ -175,6 +182,7 @@ private:
     void        append_menu_item_add_svg(wxMenu *menu, ModelVolumeType type, bool is_submenu_item = true);    
     void        append_menu_items_add_volume(wxMenu* menu);
     wxMenuItem* append_menu_item_layers_editing(wxMenu* menu);
+    wxMenuItem* append_menu_item_add_painted_modifier(wxMenu* menu, std::function<bool()> enable_condition);
     wxMenuItem* append_menu_item_settings(wxMenu* menu);
     wxMenuItem* append_menu_item_change_type(wxMenu* menu);
     wxMenuItem* append_menu_item_instance_to_object(wxMenu* menu);

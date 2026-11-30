@@ -2,12 +2,15 @@
 #include "UiInspector.hpp"
 
 #include "CanvasTarget.hpp"
-#include "McpService.hpp"
-#include "McpTypes.hpp"
+#include "McpTools.hpp"
+#include "WindowNames.hpp"
 #include "ModalTracker.hpp"
+#include "ScreenCapture.hpp"
+#include "WindowControl.hpp"
 #include "slic3r/GUI/3DScene.hpp"
 #include "slic3r/GUI/BBLTopbar.hpp"
 #include "slic3r/GUI/Camera.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 #include "slic3r/GUI/GLCanvas3D.hpp"
 #include "slic3r/GUI/ExtraRenderers.hpp"
 #include "slic3r/GUI/GLToolbar.hpp"
@@ -35,6 +38,7 @@
 #include "slic3r/GUI/Widgets/SideButton.hpp"
 #include "slic3r/GUI/Widgets/ComboBox.hpp"
 #include "slic3r/GUI/Widgets/DropDown.hpp"
+#include "slic3r/GUI/Widgets/LabeledCheckBox.hpp"
 #include "slic3r/GUI/Widgets/RadioBox.hpp"
 #include "slic3r/GUI/Widgets/RadioGroup.hpp"
 #include "slic3r/GUI/Widgets/SpinInput.hpp"
@@ -95,6 +99,7 @@
 #include <wx/tglbtn.h>
 #include <wx/toplevel.h>
 #include <wx/arrstr.h>
+#include <wx/aui/floatpane.h>
 #include <wx/bookctrl.h>
 #include <wx/tracker.h>
 #include <wx/utils.h>
@@ -183,7 +188,8 @@ std::string kind_of(wxWindow* w)
         return "webview";
     if (dynamic_cast<::Button*>(w) != nullptr || dynamic_cast<wxButton*>(w) != nullptr || dynamic_cast<::SideButton*>(w) != nullptr)
         return "button";
-    if (dynamic_cast<wxCheckBox*>(w) != nullptr)
+    // A LabeledCheckBox is one checkbox with its own label, not the CheckBox and the label it is made of.
+    if (dynamic_cast<wxCheckBox*>(w) != nullptr || dynamic_cast<::LabeledCheckBox*>(w) != nullptr)
         return "checkbox";
     if (dynamic_cast<wxBitmapToggleButton*>(w) != nullptr || dynamic_cast<wxToggleButton*>(w) != nullptr)
         return "toggle";
@@ -337,8 +343,19 @@ std::string value_of(wxWindow* w)
     return {};
 }
 
+wxWindow* check_part(wxWindow* w)
+{
+    if (dynamic_cast<::LabeledCheckBox*>(w) != nullptr)
+        for (wxWindow* child : w->GetChildren())
+            if (dynamic_cast<::CheckBox*>(child) != nullptr)
+                return child;
+    return w;
+}
+
 int checked_of(wxWindow* w)
 {
+    if (wxWindow* check = check_part(w); check != w)
+        return checked_of(check);
     if (const SelectorOption option = selector_option(w); option.selector != nullptr)
         return option.selected ? 1 : 0;
     if (auto* c = dynamic_cast<wxCheckBox*>(w)) {
@@ -427,15 +444,7 @@ std::string label_of(wxWindow* w)
             label.clear();
     }
     label.Replace("\n", " ");
-    std::string out = into_u8(wxStripMenuCodes(label));
-    if (out.size() > 120) {
-        // Cut where a character starts, so the label stays UTF-8.
-        std::size_t cut = 117;
-        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
-            --cut;
-        out = out.substr(0, cut) + "...";
-    }
-    return out;
+    return into_u8(wxStripMenuCodes(label));
 }
 
 // Orca's setting fields have a "parameter name: <option key>" line in their tooltip.
@@ -482,24 +491,34 @@ wxPoint client_pos_in_tlw(wxWindow* w)
 
 // Shown top-level windows: the main frame first, then the others (modal dialogs last, in the
 // order they opened).
-std::vector<wxTopLevelWindow*> top_level_windows(McpService& service)
+std::vector<wxTopLevelWindow*> top_level_windows(ModalTracker& modals)
 {
     std::vector<wxTopLevelWindow*> out;
     if (wxGetApp().mainframe != nullptr && wxGetApp().mainframe->IsShown())
         out.push_back(wxGetApp().mainframe);
-    const auto& modals = service.modals().stack();
+    const auto& stack = modals.stack();
     for (wxWindow* w : wxTopLevelWindows) {
         auto* tlw = dynamic_cast<wxTopLevelWindow*>(w);
         if (tlw == nullptr || !tlw->IsShown() || tlw == wxGetApp().mainframe || tlw->GetName() == kHiddenFromAutomation)
             continue;
-        if (std::find(modals.begin(), modals.end(), tlw) != modals.end())
+        if (std::find(stack.begin(), stack.end(), tlw) != stack.end())
             continue;
         out.push_back(tlw);
     }
-    for (wxDialog* d : modals)
+    for (wxDialog* d : stack)
         if (d->IsShown())
             out.push_back(d);
     return out;
+}
+
+// A menu item's label as automation names it, without the key shown after it (MainFrame::menu_item_label()), so
+// a menu path is the same on every platform. Only a GUI_App has a main window: the unit tests run menus under a
+// plain wxApp.
+std::string menu_label(const wxMenuItem& item)
+{
+    const auto*      app   = dynamic_cast<const GUI_App*>(wxTheApp);
+    const MainFrame* frame = app != nullptr ? app->mainframe : nullptr;
+    return into_u8(frame != nullptr ? frame->menu_item_label(item) : item.GetItemLabelText());
 }
 
 // The menus of the main window: its menu bar on macOS, the title bar's File and dropdown menus
@@ -521,24 +540,31 @@ std::vector<std::pair<std::string, wxMenu*>> main_menus()
         if (wxMenu* top = topbar->GetTopMenu())
             for (wxMenuItem* item : top->GetMenuItems())
                 if (item->IsSubMenu())
-                    out.emplace_back(into_u8(item->GetItemLabelText()), item->GetSubMenu());
+                    out.emplace_back(menu_label(*item), item->GetSubMenu());
     }
     return out;
 }
 
-// Finds a menu item by id under the main menus, with its label path and owning menu.
-wxMenuItem* find_menu_item(int id, std::string* path, wxMenu** owner)
+// The menu `menu` is a submenu of, at any depth, or `menu` itself.
+wxMenu& menu_root(wxMenu& menu)
+{
+    wxMenu* root = &menu;
+    while (root->GetParent() != nullptr)
+        root = root->GetParent();
+    return *root;
+}
+
+// Finds a menu item by id under the main menus, with its label path.
+wxMenuItem* find_menu_item(int id, std::string* path)
 {
     std::function<wxMenuItem*(wxMenu*, const std::string&)> search = [&](wxMenu* menu, const std::string& prefix) -> wxMenuItem* {
         for (wxMenuItem* item : menu->GetMenuItems()) {
             if (item->IsSeparator())
                 continue;
-            const std::string here = prefix + ">" + into_u8(item->GetItemLabelText());
+            const std::string here = prefix + ">" + menu_label(*item);
             if (item->GetId() == id && !item->IsSubMenu()) {
                 if (path)
                     *path = here;
-                if (owner)
-                    *owner = menu;
                 return item;
             }
             if (item->IsSubMenu())
@@ -559,7 +585,7 @@ wxMenuItem* find_menu_path(const std::string& wanted, int& id)
         for (wxMenuItem* item : menu->GetMenuItems()) {
             if (item->IsSeparator())
                 continue;
-            const std::string here = prefix + ">" + into_u8(item->GetItemLabelText());
+            const std::string here = prefix + ">" + menu_label(*item);
             if (!item->IsSubMenu() && lower(here) == lower(wanted)) {
                 id = item->GetId();
                 return item;
@@ -588,7 +614,7 @@ std::vector<MenuEntry> menu_entries(wxMenu& menu)
             if (item->IsSeparator())
                 continue;
             MenuEntry e;
-            e.label     = into_u8(item->GetItemLabelText());
+            e.label     = menu_label(*item);
             e.parent    = parent;
             e.id        = item->GetId();
             e.enabled   = enabled && item->IsEnabled();
@@ -615,16 +641,17 @@ bool is_native_control(wxWindow* w)
 
 } // namespace
 
-std::string no_modal_dialog(McpService& service)
+std::string no_modal_dialog(ModalTracker& modals)
 {
     std::string open;
-    for (wxTopLevelWindow* tlw : top_level_windows(service))
+    for (wxTopLevelWindow* tlw : top_level_windows(modals))
         if (tlw != wxGetApp().mainframe && dynamic_cast<wxDialog*>(tlw) != nullptr)
             open += (open.empty() ? "\"" : ", \"") + label_of(tlw) + "\"";
     if (open.empty())
         return "No modal dialog is open";
-    return "No modal dialog is open. Open without blocking the app: " + open + ". ui_snapshot lists such a window; with its ref as "
-           "root it reads that window alone, and the window's own close button or ui_key Escape with its ref as target closes it";
+    return "No modal dialog is open. Open without blocking the app: " + open + ". window_list lists such a window with its ref: "
+           "window_screenshot captures it with the ref as target, widget_list reads it alone with the ref as target, and the window's own "
+           "close button or keyboard_press Escape with its ref as target closes it";
 }
 
 // Stable English gizmo names for refs and locators: the names Orca uses for the gizmos it names,
@@ -663,7 +690,7 @@ GLGizmosManager::EType gizmo_from_name(const std::string& name)
     return GLGizmosManager::Undefined;
 }
 
-// The mouse tools' modifiers, named as in ui_key's chords so both mean the same keys: ctrl (or cmd) is
+// The mouse tools' modifiers, named as in keyboard_press's chords so both mean the same keys: ctrl (or cmd) is
 // the shortcut modifier, Command on macOS, and rawctrl is the macOS Control key.
 int parse_modifiers(const std::vector<std::string>& mods)
 {
@@ -891,6 +918,8 @@ private:
 // arrives. A synthesized press reaches a background app as it is, and the canvas taking the focus on the press
 // makes Windows move the focus away and back: the kill-focus handler then drops the ImGui item being pressed and
 // releases the held modifiers, and the click is lost.
+// A key sent to the canvas gets it first too (UiInspector::key()), since a real one reaches only the window
+// holding the focus.
 void focus_for_press(GLCanvas3D& canvas)
 {
     wxGLCanvas* glc = canvas.get_wxglcanvas();
@@ -995,13 +1024,13 @@ CanvasView canvas_view(GLCanvas3D& canvas)
 }
 
 // The logical pixel of `canvas` showing a point of the model: {object, instance, volume} and either
-// `point` (with `frame` "volume", the part's mesh coordinates, or "world", the scene's) or `spot`.
+// `point` (with `frame` "part", the part's mesh coordinates, or "world", the scene's) or `spot`.
 // With `check` "surface" a click there must land on that part at that point (see check_surface()).
 wxPoint target_pixel(GLCanvas3D& canvas, const json& target, const std::string& check, double tolerance)
 {
     if (!target.is_object())
-        throw ToolFailure("A model target is {object, instance, volume, point | spot}");
-    const int oi = target.value("object", -1), ii = target.value("instance", 0), vi = target.value("volume", 0);
+        throw ToolFailure("A model target is {object, instance, part, point | spot}");
+    const int oi = target.value("object", -1), ii = target.value("instance", 0), vi = target.value("part", 0);
     const std::string what = "object " + std::to_string(oi) + " instance " + std::to_string(ii) + " part " + std::to_string(vi);
     // The instance the open gizmo works on draws its parts itself, even while their scene entries are
     // inactive (the painters deactivate them).
@@ -1018,7 +1047,7 @@ wxPoint target_pixel(GLCanvas3D& canvas, const json& target, const std::string& 
     // The assemble view shows only the objects selected when it opened, and clears `visible` on the rest.
     if (shown == nullptr || shown->mesh_raycaster == nullptr || !shown->visible || (!shown->is_active && !own(shown)))
         throw ToolFailure(what + " is not shown in the " + std::string(canvas_name(&canvas)) +
-                          " view (list_objects lists objects and parts; the assemble view shows the objects selected when it opened)");
+                          " view (object_list lists objects and parts; the assemble view shows the objects selected when it opened)");
     const Transform3d world = shown->world_matrix();
     const AABBMesh&   mesh  = shown->mesh_raycaster->get_aabb_mesh();
 
@@ -1036,11 +1065,11 @@ wxPoint target_pixel(GLCanvas3D& canvas, const json& target, const std::string& 
         if (!p.is_array() || p.size() != 3)
             throw ToolFailure("point is [x, y, z]");
         point = Vec3d(p[0].get<double>(), p[1].get<double>(), p[2].get<double>());
-        const std::string frame = target.value("frame", "volume");
-        if (frame == "volume")
+        const std::string frame = target.value("frame", "part");
+        if (frame == "part")
             point = world * point;
         else if (frame != "world")
-            throw ToolFailure("frame is volume or world");
+            throw ToolFailure("frame is part or world");
     } else {
         throw ToolFailure("A model target needs point or spot");
     }
@@ -1048,7 +1077,7 @@ wxPoint target_pixel(GLCanvas3D& canvas, const json& target, const std::string& 
     const CanvasView view      = canvas_view(canvas);
     const auto       projected = project_point(view, point);
     if (!projected)
-        throw ToolFailure("The point of " + what + " is off screen; turn or zoom the camera with set_view");
+        throw ToolFailure("The point of " + what + " is off screen; turn or zoom the camera with view_set");
     // Events carry whole logical pixels: the click goes through this one, not the projected point.
     const wxPoint pixel(int(std::lround(projected->x())), int(std::lround(projected->y())));
 
@@ -1074,7 +1103,7 @@ wxPoint target_pixel(GLCanvas3D& canvas, const json& target, const std::string& 
         const std::string why   = check_surface(point, pixel_ray(view, Vec2d(pixel.x, pixel.y)), meshes, clip ? &*clip : nullptr, beds, limit);
         if (!why.empty())
             throw ToolFailure("A click at the point of " + what + " would miss it: " + why +
-                              ". Turn the camera with set_view, or pass check:\"point\" for a point off the surface");
+                              ". Turn the camera with view_set, or pass check:\"point\" for a point off the surface");
     } else if (check != "point") {
         throw ToolFailure("check is surface or point");
     }
@@ -1191,11 +1220,6 @@ std::string plate_label(PartPlate& plate)
     return label;
 }
 
-std::string no_such_plate(int plate, int count)
-{
-    return "Plate " + std::to_string(plate) + " does not exist (plates 0.." + std::to_string(count - 1) + ")";
-}
-
 } // namespace
 
 std::vector<GLCanvas3D*> live_canvases()
@@ -1246,10 +1270,18 @@ wxWindow* owning_window(wxWindow* w)
     return top;
 }
 
+bool skipped_by_walks(const wxWindow* w) { return w->GetName() == kHiddenFromAutomation; }
+
 bool hidden_from_automation(const wxWindow* w)
 {
-    const wxWindow* top = owning_window(const_cast<wxWindow*>(w));
-    return top != nullptr && top->GetName() == kHiddenFromAutomation;
+    for (const wxWindow* at = w; at != nullptr; at = at->GetParent()) {
+        if (at->GetName() == kHiddenFromAutomation)
+            return true;
+        // A popup belongs to the window that opened it; any other top-level window ends the chain.
+        if (at->IsTopLevel() && dynamic_cast<const wxPopupWindow*>(at) == nullptr)
+            return false;
+    }
+    return false;
 }
 
 std::string within_of(wxWindow* w)
@@ -1263,7 +1295,7 @@ std::vector<wxWindow*> popups_of(wxWindow* top)
     std::vector<wxWindow*> out;
     std::function<void(wxWindow*)> visit = [&](wxWindow* w) {
         for (wxWindow* child : w->GetChildren()) {
-            if (dynamic_cast<wxTopLevelWindow*>(child) != nullptr || !child->IsShown())
+            if (dynamic_cast<wxTopLevelWindow*>(child) != nullptr || !child->IsShown() || skipped_by_walks(child))
                 continue;
             if (dynamic_cast<wxPopupWindow*>(child) != nullptr)
                 out.push_back(child);
@@ -1377,7 +1409,7 @@ std::optional<std::string> cell_text(wxDataViewModel& model, const wxDataViewIte
     return std::nullopt;
 }
 
-// What an object list row stands for, by the indices list_objects uses.
+// What an object list row stands for, by the indices object_list uses.
 std::string object_row_note(ObjectDataViewModel& model, const wxDataViewItem& item)
 {
     int            plate  = -1;
@@ -1442,8 +1474,15 @@ void data_view_rows(wxDataViewCtrl& ctrl, std::vector<ListRow>& out, std::size_t
                 }
                 if (!labelled)
                     row.path.emplace_back();
-                if (objects != nullptr)
+                if (objects != nullptr) {
                     row.note = object_row_note(*objects, item);
+                    // A plate's, an object's, a part's or a height range's settings of its own show as the icon that
+                    // resets them.
+                    const auto* node     = static_cast<const ObjectDataViewModelNode*>(item.GetID());
+                    const bool  settable = (objects->GetItemType(item) & (itPlate | itObject | itVolume | itLayer)) != 0;
+                    if (node != nullptr && settable && node->IsActionEnabled())
+                        row.note += ", has settings";
+                }
                 row.selected = ctrl.IsSelected(item);
                 row.shown    = shown;
                 row.depth    = depth;
@@ -1656,12 +1695,15 @@ json click_data_view_row(wxDataViewCtrl& ctrl, const ListRow& row, const std::st
     ctrl.EnsureVisible(row.item, col); // expands the branches above it and scrolls to it
     scroll_into_view(&ctrl);
     const wxRect cell = ctrl.GetItemRect(row.item, col);
-    if (cell.IsEmpty())
-        throw ToolFailure("\"" + row.path.back() + "\" can't be scrolled into the list's view; make the window taller with set_view window_size");
+    // A row the list ends with can be only partly shown, its rect reaching past the list's edge: a click at
+    // the middle of that rect is a click outside the list, which its owner ignores.
+    const wxRect shown = cell.IsEmpty() ? wxRect() : cell.Intersect(ctrl.GetClientRect());
+    if (shown.IsEmpty())
+        throw ToolFailure("\"" + row.path.back() + "\" can't be scrolled into the list's view; make the window taller with window_set size");
     // The pointer stays on the cell for the click: the object list acts on the cell under it (Printable
     // toggles printability, Editing resets the row's settings).
     wxMouseState pointer;
-    pointer.SetPosition(ctrl.ClientToScreen(wxPoint(cell.x + cell.width / 2, cell.y + cell.height / 2)));
+    pointer.SetPosition(ctrl.ClientToScreen(wxPoint(shown.x + shown.width / 2, shown.y + shown.height / 2)));
     SyntheticInput::set_mouse(pointer);
 
     // A right click selects an unselected row only; Ctrl toggles a row in the selection, Shift selects
@@ -1886,7 +1928,7 @@ std::vector<std::pair<wxWindow*, ListRow>> find_rows(const std::vector<wxWindow*
                 if (wanted.empty() || row_matches(row.path, wanted, current))
                     out.emplace_back(w, std::move(row));
         for (wxWindow* child : w->GetChildren())
-            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr)
+            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr && !skipped_by_walks(child))
                 visit(child);
     };
     for (wxWindow* root : roots) {
@@ -1900,7 +1942,7 @@ std::vector<std::pair<wxWindow*, ListRow>> find_rows(const std::vector<wxWindow*
 json click_row(wxWindow& list, const ListRow& row, const std::string& column, const ClickOptions& o)
 {
     if (!list.IsShownOnScreen())
-        throw ToolFailure("The list is no longer shown; take a new ui_snapshot");
+        throw ToolFailure("The list is no longer shown; call widget_list again");
     if (!list.IsEnabled())
         throw ToolFailure("The list is disabled");
     if (!row.enabled)
@@ -1936,11 +1978,11 @@ json click_row(wxWindow& list, const ListRow& row, const std::string& column, co
 json input_row(wxWindow& list, const ListRow& row, const std::string& column, const json& value)
 {
     if (!list.IsShownOnScreen())
-        throw ToolFailure("The list is no longer shown; take a new ui_snapshot");
+        throw ToolFailure("The list is no longer shown; call widget_list again");
     if (!list.IsEnabled())
         throw ToolFailure("The list is disabled");
     if (dynamic_cast<wxGrid*>(&list) != nullptr)
-        throw ToolFailure("Table cells are read-only here; edit object settings with set_settings {scope: \"object\"}");
+        throw ToolFailure("Table cells are read-only here; edit object settings with settings_set {target: \"object\"}");
     const std::string text = value.is_string() ? lower(value.get<std::string>()) : value.dump();
     if (!value.is_boolean() && text != "true" && text != "false" && text != "1" && text != "0")
         throw ToolFailure("A row takes true or false, for its checkbox");
@@ -1970,7 +2012,7 @@ json input_row(wxWindow& list, const ListRow& row, const std::string& column, co
         }
         return {{"row", joined(row.path, ">")}, {"checked", checks->IsChecked(n)}};
     }
-    throw ToolFailure("This row has no checkbox; use ui_click");
+    throw ToolFailure("This row has no checkbox; use widget_click");
 }
 
 // ---- snapshot ---------------------------------------------------------------------------------
@@ -1991,7 +2033,14 @@ bool UiInspector::push(UiNode node, UiTarget target, std::vector<UiNode>& nodes,
     }
     if (web)
         ++m_web_nodes;
-    const uint64_t generation = m_service.ui_generation();
+    node.ref = add_ref(std::move(target));
+    nodes.push_back(std::move(node));
+    return true;
+}
+
+std::string UiInspector::add_ref(UiTarget target)
+{
+    const uint64_t generation = m_ui_generation();
     std::function<bool()> alive;
     char                  kind = 'w';
     switch (target.kind) {
@@ -2014,7 +2063,7 @@ bool UiInspector::push(UiNode node, UiTarget target, std::vector<UiNode>& nodes,
         const std::string path = target.menu_path;
         alive = [id, path] {
             std::string now;
-            return find_menu_item(id, &now, nullptr) != nullptr && now == path;
+            return find_menu_item(id, &now) != nullptr && now == path;
         };
         break;
     }
@@ -2062,9 +2111,7 @@ bool UiInspector::push(UiNode node, UiTarget target, std::vector<UiNode>& nodes,
         break;
     }
     }
-    node.ref = m_refs.add(kind, generation, std::move(target), std::move(alive));
-    nodes.push_back(std::move(node));
-    return true;
+    return m_refs.add(kind, generation, std::move(target), std::move(alive));
 }
 
 void UiInspector::add_menus(wxMenu* menu, const std::string& path, wxWindow* frame, int depth, std::vector<UiNode>& nodes,
@@ -2073,12 +2120,12 @@ void UiInspector::add_menus(wxMenu* menu, const std::string& path, wxWindow* fra
     for (wxMenuItem* item : menu->GetMenuItems()) {
         if (item->IsSeparator())
             continue;
-        const std::string label = into_u8(item->GetItemLabelText());
+        const std::string label = menu_label(*item);
         const std::string here  = path + ">" + label;
         UiNode node;
         node.kind    = item->IsSubMenu() ? "menu" : "menu_item";
         node.label   = label;
-        node.enabled = item->IsEnabled();
+        node.enabled = menu_item_reachable(*item);
         node.depth   = depth;
         if (item->IsCheckable())
             node.checked = item->IsChecked() ? 1 : 0;
@@ -2258,7 +2305,7 @@ void UiInspector::add_imgui_items(GLCanvas3D& canvas, int depth, std::vector<UiN
             header.x = at.x, header.y = at.y, header.w = br.x - at.x, header.h = br.y - at.y;
             if (w->ScrollMax.y > 0.f)
                 header.note = "scroll " + std::to_string(int(w->Scroll.y)) + "/" + std::to_string(int(w->ScrollMax.y)) +
-                              "; ui_mouse wheel over it scrolls it";
+                              "; mouse_gesture wheel over it scrolls it";
         }
         push_plain(std::move(header));
 
@@ -2274,7 +2321,7 @@ void UiInspector::add_imgui_items(GLCanvas3D& canvas, int depth, std::vector<UiN
                 const ImGuiWrapper::RecordedText& text = texts[e.text];
                 UiNode node;
                 node.kind  = "text";
-                node.label = text.text.size() > 120 ? text.text.substr(0, 117) + "..." : text.text;
+                node.label = text.text;
                 std::replace(node.label.begin(), node.label.end(), '\n', ' ');
                 node.depth = depth + 1;
                 const wxPoint at = imgui_to_canvas(canvas, text.x, text.y);
@@ -2293,12 +2340,13 @@ void UiInspector::add_imgui_items(GLCanvas3D& canvas, int depth, std::vector<UiN
             node.label = labels[std::size_t(e.item)];
             node.name  = name == node.label ? std::string() : name;
             node.value = imgui_value(item);
+            node.focused = item.focused;
             if (item.flags & ImGuiItemStatusFlags_Checkable)
                 node.checked = (item.flags & ImGuiItemStatusFlags_Checked) ? 1 : 0;
             if ((node.cls == "slider" || node.cls == "drag") && (item.flags & ImGuiItemStatusFlags_Inputable) == 0)
                 node.note = "no typing";
             if (item.clipped)
-                node.note += std::string(node.note.empty() ? "" : ", ") + "clipped: ui_click and ui_input scroll it into view";
+                node.note += std::string(node.note.empty() ? "" : ", ") + "clipped: widget_click and widget_set_value scroll it into view";
             node.depth = depth + 1;
             node.x = at.x, node.y = at.y, node.w = br.x - at.x, node.h = br.y - at.y;
             UiTarget t;
@@ -2355,7 +2403,7 @@ void UiInspector::walk(wxWindow* w, int depth, std::vector<UiNode>& nodes, std::
         node.label   = label == node.value ? std::string() : label;
         node.name    = name;
         node.option  = option_key_of(w);
-        node.enabled = w->IsEnabled();
+        node.enabled = check_part(w)->IsEnabled();
         node.focused = wxWindow::FindFocus() == w;
         node.checked = checked_of(w);
         node.depth   = depth;
@@ -2390,8 +2438,14 @@ void UiInspector::walk(wxWindow* w, int depth, std::vector<UiNode>& nodes, std::
         push(std::move(node), std::move(t), nodes, omitted, o);
         child_depth = depth + 1;
     }
-    if (top && w == wxGetApp().mainframe && o.include_menus)
-        for (const auto& [label_text, menu] : main_menus()) {
+    if (top && w == wxGetApp().mainframe && o.include_menus) {
+        const auto menus = main_menus();
+        // Each menu tree's handlers run once: Windows' top bar holds the menus after File in one menu.
+        std::set<wxMenu*> updated;
+        for (const auto& entry : menus)
+            if (updated.insert(&menu_root(*entry.second)).second)
+                update_menu_ui(*entry.second, *w);
+        for (const auto& [label_text, menu] : menus) {
             if (o.query.empty() && int(nodes.size() - m_web_nodes) < o.max_nodes) {
                 UiNode m;
                 m.ref   = "-";
@@ -2402,6 +2456,7 @@ void UiInspector::walk(wxWindow* w, int depth, std::vector<UiNode>& nodes, std::
             }
             add_menus(menu, label_text, w, child_depth + 1, nodes, omitted, o);
         }
+    }
     if (kind == "canvas")
         for (GLCanvas3D* canvas : ui_canvases())
             if (canvas->get_wxglcanvas() == w)
@@ -2445,13 +2500,14 @@ void UiInspector::walk(wxWindow* w, int depth, std::vector<UiNode>& nodes, std::
     if (auto* web = dynamic_cast<wxWebView*>(w); web != nullptr && interesting)
         add_page(*web, child_depth, nodes, omitted, o);
     // Web views and canvases are listed by their own means; Orca's composite inputs are one
-    // control to the agent, not their inner text field and buttons; a table's inner windows are its
-    // rows.
-    if (kind == "webview" || kind == "canvas" || kind == "text" || kind == "spin" || kind == "combo" || dynamic_cast<wxGrid*>(w) != nullptr)
+    // control to the agent, not their inner text field and buttons, nor a labelled checkbox's check
+    // and label; a table's inner windows are its rows.
+    if (kind == "webview" || kind == "canvas" || kind == "text" || kind == "spin" || kind == "combo" || kind == "checkbox" ||
+        dynamic_cast<wxGrid*>(w) != nullptr)
         return;
     // Popups are listed after the window they belong to (snapshot()).
     for (wxWindow* child : w->GetChildren())
-        if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr)
+        if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr && !skipped_by_walks(child))
             walk(child, child_depth, nodes, omitted, o);
 }
 
@@ -2489,25 +2545,25 @@ std::vector<wxWindow*> UiInspector::snapshot_roots(const SnapshotOptions& o)
             roots.push_back(popup);
     };
     if (o.root == "dialog") {
-        if (wxDialog* d = m_service.modals().top())
+        if (wxDialog* d = m_modals.top())
             with_popups(d);
         else
-            throw ToolFailure(no_modal_dialog(m_service));
+            throw ToolFailure(no_modal_dialog(m_modals));
     } else if (o.root == "main") {
         if (wxGetApp().mainframe == nullptr)
             throw ToolFailure("The main window is not up yet");
         with_popups(wxGetApp().mainframe);
     } else if (o.root == "popup") {
-        for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+        for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
             for (wxWindow* popup : popups_of(tlw))
                 roots.push_back(popup);
     } else if (o.root == "all" || o.root.empty()) {
-        for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+        for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
             with_popups(tlw);
     } else {
         const UiTarget t = resolve(json(o.root));
         if (t.kind != UiTarget::Kind::Window || t.window.get() == nullptr)
-            throw ToolFailure("root must be all, main, dialog, popup or the ref of a window");
+            throw ToolFailure("target must be all, main, dialog, popup or the ref of a window");
         roots.push_back(t.window.get());
     }
     return roots;
@@ -2516,7 +2572,7 @@ std::vector<wxWindow*> UiInspector::snapshot_roots(const SnapshotOptions& o)
 std::vector<wxWebView*> UiInspector::snapshot_pages(const SnapshotOptions& o, std::vector<wxWebView*>* behind)
 {
     std::vector<wxWebView*> out;
-    wxDialog*               top = m_service.modals().top();
+    wxDialog*               top = m_modals.top();
     std::function<void(wxWindow*)> visit = [&](wxWindow* w) {
         if (!w->IsShownOnScreen() || hidden_from_automation(w))
             return;
@@ -2529,7 +2585,7 @@ std::vector<wxWebView*> UiInspector::snapshot_pages(const SnapshotOptions& o, st
             return;
         }
         for (wxWindow* child : w->GetChildren())
-            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr)
+            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr && !skipped_by_walks(child))
                 visit(child);
     };
     if (o.include_web)
@@ -2549,10 +2605,10 @@ std::vector<wxWebView*> UiInspector::web_views(const std::string& within)
             return;
         }
         for (wxWindow* child : w->GetChildren())
-            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr)
+            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && !skipped_by_walks(child))
                 visit(child);
     };
-    for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+    for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
         if (within.empty() || label_of(tlw) == within)
             visit(tlw);
     return out;
@@ -2568,9 +2624,84 @@ json UiInspector::snapshot(const SnapshotOptions& o)
     json out{{"tree", format_snapshot(nodes, omitted)}, {"nodes", nodes.size()}};
     if (omitted > 0)
         out["omitted"] = omitted;
-    json dialogs = m_service.modals().snapshot();
+    json dialogs = m_modals.snapshot();
     if (!dialogs.empty())
         out["dialogs"] = std::move(dialogs);
+    return out;
+}
+
+namespace {
+
+// Whether `w` shows a web view, outside the windows and panes hidden from automation.
+bool shows_web_view(wxWindow* w)
+{
+    if (dynamic_cast<wxWebView*>(w) != nullptr)
+        return w->IsShownOnScreen();
+    for (wxWindow* child : w->GetChildren())
+        if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && dynamic_cast<wxPopupWindow*>(child) == nullptr && child->IsShown() &&
+            !skipped_by_walks(child) && shows_web_view(child))
+            return true;
+    return false;
+}
+
+} // namespace
+
+json UiInspector::window_entry(wxTopLevelWindow& tlw, bool modal)
+{
+    const bool        main  = &tlw == wxGetApp().mainframe;
+    auto*             dlg   = dynamic_cast<wxDialog*>(&tlw);
+    const std::string title = label_of(&tlw);
+    json w{{"title", title},
+           {"kind", main ? "main" : dynamic_cast<wxAuiFloatingFrame*>(&tlw) != nullptr ? "panel" : dlg != nullptr ? "dialog" : "window"},
+           {"modal", modal}};
+    if (tlw.GetName() == kHiddenFromAutomation) {
+        w["hidden"] = true;
+    } else if (dlg != nullptr && is_native_dialog(dlg)) {
+        // dialog_answer answers it; no other tool reaches into it.
+        w["native"] = true;
+    } else {
+        // The locator widget_list gives the window, so a journal records the same.
+        UiTarget t;
+        t.kind    = UiTarget::Kind::Window;
+        t.window  = &tlw;
+        t.locator = {{"class", short_class(&tlw)}};
+        if (!title.empty())
+            t.locator["label"] = title;
+        if (const std::string name = meaningful_name(&tlw); !name.empty())
+            t.locator["name"] = name;
+        w["ref"] = add_ref(std::move(t));
+        w["web"] = shows_web_view(&tlw);
+        if (window_positions_known()) {
+            const wxPoint pos = tlw.GetScreenPosition();
+            w["x"] = pos.x, w["y"] = pos.y;
+        }
+        const wxSize size = window_size(tlw);
+        w["width"] = size.x, w["height"] = size.y;
+        w["state"] = window_state(tlw);
+        // The main window's style leaves wxRESIZE_BORDER out on macOS, where a person resizes it all the same.
+        w["resizable"] = main || tlw.HasFlag(wxRESIZE_BORDER);
+    }
+    return w;
+}
+
+json UiInspector::windows()
+{
+    const std::vector<wxDialog*>& modals = m_modals.stack();
+    json                          out    = json::array();
+    if (wxGetApp().mainframe != nullptr && wxGetApp().mainframe->IsShown())
+        out.push_back(window_entry(*wxGetApp().mainframe, false));
+    for (wxWindow* w : wxTopLevelWindows) {
+        auto* tlw = dynamic_cast<wxTopLevelWindow*>(w);
+        if (tlw == nullptr || !tlw->IsShown() || tlw == wxGetApp().mainframe || std::find(modals.begin(), modals.end(), tlw) != modals.end())
+            continue;
+        // A window hidden from automation is the only modal one the tracker leaves off its stack.
+        auto* dlg = dynamic_cast<wxDialog*>(tlw);
+        out.push_back(window_entry(*tlw, dlg != nullptr && dlg->IsModal()));
+    }
+    // A native dialog may not report itself shown while its box is up.
+    for (wxDialog* d : modals)
+        if (d->IsShown() || is_native_dialog(d))
+            out.push_back(window_entry(*d, true));
     return out;
 }
 
@@ -2580,7 +2711,7 @@ UiTarget UiInspector::resolve(const json& target)
 {
     if (target.is_string()) {
         std::string     err;
-        const UiTarget* t = m_refs.resolve(target.get<std::string>(), m_service.ui_generation(), err);
+        const UiTarget* t = m_refs.resolve(target.get<std::string>(), m_ui_generation(), err);
         if (t == nullptr)
             throw ToolFailure(err);
         UiTarget out = *t;
@@ -2598,13 +2729,13 @@ UiTarget UiInspector::resolve(const json& target)
         return out;
     }
     if (!target.is_object())
-        throw ToolFailure("target must be a ref from ui_snapshot or a locator object");
+        throw ToolFailure("target must be a ref from widget_list or a locator object");
     // A ref written the way locators are, {ref: "w12"}.
     if (target.size() == 1 && target.contains("ref") && target["ref"].is_string())
         return resolve(target["ref"]);
     if (is_web_locator(target))
-        throw ToolFailure("A {css} or {web} locator names an element of a web page, which ui_click, ui_input, ui_key, ui_mouse and "
-                          "webview_eval take; here give a widget's ref or locator");
+        throw ToolFailure("A {css} or {web} locator names an element of a web page, which widget_click, widget_set_value, keyboard_press, "
+                          "mouse_gesture and webview_run_javascript take; here give a widget's ref or locator");
 
     UiTarget t;
     t.locator = target;
@@ -2612,7 +2743,7 @@ UiTarget UiInspector::resolve(const json& target)
         int         id   = -1;
         const std::string path = target["menu"].get<std::string>();
         if (find_menu_path(path, id) == nullptr)
-            throw ToolFailure("No menu item " + path + " (ui_snapshot lists them)");
+            throw ToolFailure("No menu item " + path + " (widget_list lists them)");
         t.kind      = UiTarget::Kind::MenuItem;
         t.window    = wxGetApp().mainframe;
         t.menu_id   = id;
@@ -2665,14 +2796,14 @@ UiTarget UiInspector::resolve(const json& target)
                     names.push_back(gizmo_name(g));
                 throw ToolFailure("No gizmo " + t.name, {{"gizmos", names}});
             }
-            t.name = gizmo_name(t.gizmo); // replies name it as get_state does
+            t.name = gizmo_name(t.gizmo); // replies name it as app_state does
             return t;
         }
         // ImGui item: search the named canvas, or every canvas when none was named.
         const auto matches = match_imgui(target);
         const int  index   = target.value("index", -1);
         if (matches.empty())
-            throw ToolFailure("No ImGui item matches " + target.dump() + " in the last frame; show its panel first (ui_snapshot lists them)");
+            throw ToolFailure("No ImGui item matches " + target.dump() + " in the last frame; show its panel first (widget_list lists them)");
         if (matches.size() > 1 && index < 0)
             throw ToolFailure(std::to_string(matches.size()) + " ImGui items match " + target.dump() + "; add \"index\" (0-based) or use a ref");
         if (index >= int(matches.size()))
@@ -2708,8 +2839,8 @@ UiTarget UiInspector::resolve(const json& target)
             // Global/Objects switch is on Objects.
             if (any.empty())
                 throw ToolFailure("No shown list has any rows; the Prepare sidebar's object list shows when its Global/Objects "
-                                  "switch, the SwitchButton ui_snapshot labels \"Process\", is on Objects (ui_click it)");
-            throw ToolFailure("No shown list has a row " + target["row"].dump() + "; take a ui_snapshot", {{"rows", similar.empty() ? any : similar}});
+                                  "switch, the SwitchButton widget_list labels \"Process\", is on Objects (click it)");
+            throw ToolFailure("No shown list has a row " + target["row"].dump() + "; call widget_list", {{"rows", similar.empty() ? any : similar}});
         }
         if (matches.size() > 1 && index < 0)
             throw ToolFailure(std::to_string(matches.size()) + " rows match " + target.dump() + "; add \"index\" (0-based) or use a ref");
@@ -2726,7 +2857,7 @@ UiTarget UiInspector::resolve(const json& target)
     if (target.contains("tab")) {
         const auto matches = match_tabs(target);
         if (matches.empty())
-            throw ToolFailure("No tab " + target.dump() + "; take a ui_snapshot");
+            throw ToolFailure("No tab " + target.dump() + "; call widget_list");
         if (matches.size() > 1 && index < 0)
             throw ToolFailure(std::to_string(matches.size()) + " tabs match " + target.dump() + "; add \"index\" (0-based) or use a ref");
         if (index >= int(matches.size()))
@@ -2744,7 +2875,7 @@ UiTarget UiInspector::resolve(const json& target)
         throw ToolFailure("A locator needs option, label, name or class (or menu, tab, row, gltoolbar, gizmo, imgui, imgui_name)");
     const std::vector<wxWindow*> matches = match_windows(target);
     if (matches.empty())
-        throw ToolFailure("Nothing matches " + target.dump() + "; take a ui_snapshot");
+        throw ToolFailure("Nothing matches " + target.dump() + "; call widget_list");
     if (matches.size() > 1 && index < 0)
         throw ToolFailure(std::to_string(matches.size()) + " elements match " + target.dump() + "; add \"index\" (0-based) or use a ref");
     if (index >= int(matches.size()))
@@ -2772,11 +2903,13 @@ std::vector<wxWindow*> UiInspector::match_windows(const json& locator)
             if (!option.empty())
                 return; // not the inner text control too
         }
+        if (check_part(w) != w)
+            return; // a labelled checkbox's check and label are parts of it, matched as it
         for (wxWindow* child : w->GetChildren())
-            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr)
+            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && !skipped_by_walks(child))
                 visit(child);
     };
-    for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+    for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
         if (within.empty() || label_of(tlw) == within)
             visit(tlw);
     if (matches.size() > 1 && !locator.contains("class")) {
@@ -2826,7 +2959,7 @@ std::vector<std::pair<wxWindow*, ListRow>> UiInspector::match_rows(const json& l
 {
     const std::string      within = locator.value("within", "");
     std::vector<wxWindow*> roots;
-    for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+    for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
         if (within.empty() || label_of(tlw) == within)
             roots.push_back(tlw);
     const json& row = locator["row"];
@@ -2846,10 +2979,10 @@ std::vector<std::pair<wxBookCtrlBase*, int>> UiInspector::match_tabs(const json&
                 if (into_u8(book->GetPageText(i)) == text)
                     out.emplace_back(book, int(i));
         for (wxWindow* child : w->GetChildren())
-            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr)
+            if (dynamic_cast<wxTopLevelWindow*>(child) == nullptr && !skipped_by_walks(child))
                 visit(child);
     };
-    for (wxTopLevelWindow* tlw : top_level_windows(m_service))
+    for (wxTopLevelWindow* tlw : top_level_windows(m_modals))
         if (within.empty() || label_of(tlw) == within)
             visit(tlw);
     return out;
@@ -2857,7 +2990,7 @@ std::vector<std::pair<wxBookCtrlBase*, int>> UiInspector::match_tabs(const json&
 
 json UiInspector::locator_for(const UiTarget& t)
 {
-    // A page element's locator comes from its page, which the tool asks (see McpToolsUi.cpp).
+    // A page element's locator comes from its page, which the tool asks (see Tools/GuiTools.cpp).
     if (t.kind == UiTarget::Kind::WebElement)
         return t.locator;
     json loc = t.locator;
@@ -2929,20 +3062,29 @@ void UiInspector::reveal(UiTarget& target)
         target.canvas->render();
         item = imgui_record(target);
     }
+    // A scroll can carry the item past the middle. ImGui truncates line positions toward zero, so a
+    // row a fraction of a pixel high takes a pixel more above the screen's top edge than below it,
+    // and the item moves a pixel further for each row the scroll takes past that edge: Text's font
+    // list puts a font 200 rows down 200 px below where it was aimed. So each window is scrolled
+    // again from where the item landed until it shows or moves no more.
+    constexpr int max_scroll_steps = 4;
     for (ImGuiWindow* w = ImGui::FindWindowByName(item.window.c_str()); item.clipped && w != nullptr;
          w = (w->Flags & ImGuiWindowFlags_ChildWindow) != 0 ? w->ParentWindow : nullptr) {
-        if (w->ScrollMax.y <= 0.f)
-            continue;
-        ImGui::SetScrollFromPosY(w, item.y + item.h / 2.f - w->Pos.y, 0.5f);
-        for (int frame = 0; frame < 2; ++frame) {
-            target.canvas->set_as_dirty();
-            target.canvas->render();
+        for (int step = 0; item.clipped && w->ScrollMax.y > 0.f && step < max_scroll_steps; ++step) {
+            const float landed = item.y;
+            ImGui::SetScrollFromPosY(w, item.y + item.h / 2.f - w->Pos.y, 0.5f);
+            for (int frame = 0; frame < 2; ++frame) {
+                target.canvas->set_as_dirty();
+                target.canvas->render();
+            }
+            item = imgui_record(target);
+            if (item.y == landed) // the window scrolls no further that way
+                break;
         }
-        item = imgui_record(target);
     }
     if (item.clipped)
         throw ToolFailure("\"" + target.imgui_label + "\" is outside the visible part of its panel, which does not scroll to it; "
-                          "make the window taller with set_view window_size");
+                          "make the window taller with window_set size");
     target.x = item.x, target.y = item.y, target.w = item.w, target.h = item.h;
 }
 
@@ -2953,7 +3095,7 @@ ImGuiWrapper::RecordedItem UiInspector::imgui_record(const UiTarget& t) const
     const auto items = wxGetApp().imgui()->recorded_items(t.canvas);
     if (const auto at = imgui_find_item(items, t.imgui_id, t.imgui_name, t.imgui_window, t.imgui_twins))
         return items[*at];
-    throw ToolFailure("\"" + t.imgui_label + "\" is no longer shown; take a new ui_snapshot");
+    throw ToolFailure("\"" + t.imgui_label + "\" is no longer shown; call widget_list again");
 }
 
 GLCanvas3D* UiInspector::canvas_of(const UiTarget* target) const
@@ -2987,23 +3129,10 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
     case UiTarget::Kind::WebElement:
         throw ToolFailure("A page element is clicked through its page, not as a widget");
     case UiTarget::Kind::MenuItem: {
-        wxMenu*     owner = nullptr;
-        wxMenuItem* item  = find_menu_item(t.menu_id, nullptr, &owner);
-        if (item == nullptr || owner == nullptr)
-            throw ToolFailure("The menu item is gone; take a new ui_snapshot");
-        if (!item->IsEnabled())
-            throw ToolFailure("The menu item " + t.menu_path + " is disabled");
-        int checked = -1;
-        if (item->IsCheckable()) {
-            item->Check(!item->IsChecked());
-            checked = item->IsChecked() ? 1 : 0;
-        }
-        if (!owner->SendEvent(t.menu_id, checked)) {
-            wxCommandEvent evt(wxEVT_MENU, t.menu_id);
-            evt.SetInt(checked);
-            send(wxGetApp().mainframe, evt);
-        }
-        return {{"clicked", t.menu_path}};
+        wxMenuItem* item = find_menu_item(t.menu_id, nullptr);
+        if (item == nullptr || item->GetMenu() == nullptr)
+            throw ToolFailure("The menu item is gone; call widget_list again");
+        return run_menu_item(*item, *wxGetApp().mainframe, t.menu_path);
     }
     case UiTarget::Kind::ToolbarItem: {
         GLToolbar& tb = t.canvas->get_main_toolbar();
@@ -3056,7 +3185,7 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
         case GLGizmosManager::ToolbarClick::Nothing: break;
         }
         if (type == GLGizmosManager::Svg)
-            throw ToolFailure("The SVG gizmo opens on a selected SVG part: select one, or add one with run_action add_primitive_svg");
+            throw ToolFailure("The SVG gizmo opens on a selected SVG part: select one, or add one with object_add_svg");
         throw ToolFailure("The " + t.name + " gizmo did not open (select an object first?)");
     }
     case UiTarget::Kind::ImGuiItem: {
@@ -3065,7 +3194,7 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
         const wxPoint pos = imgui_to_canvas(*shown.canvas, shown.x + shown.w / 2.f, shown.y + shown.h / 2.f);
         if (const std::string cover = covered_by(*shown.canvas, pos, shown.imgui_window); !cover.empty())
             throw ToolFailure("\"" + shown.imgui_label + "\" is under " + cover +
-                              ", which would take the click; close it, or enlarge the window with set_view window_size");
+                              ", which would take the click; close it, or enlarge the window with window_set size");
         canvas_click(*shown.canvas, pos, o);
         return {{"clicked", shown.imgui_label}, {"at", {pos.x, pos.y}}};
     }
@@ -3073,7 +3202,7 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
         wxWindow*                    list = t.window.get();
         const std::optional<ListRow> row  = list != nullptr ? find_row(*list, t.row_path, t.row_twin) : std::nullopt;
         if (!row)
-            throw ToolFailure("The row is gone; take a new ui_snapshot");
+            throw ToolFailure("The row is gone; call widget_list again");
         return click_row(*list, *row, t.column, o);
     }
     case UiTarget::Kind::PlateIcon: {
@@ -3081,12 +3210,12 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
         // no plate clicks.
         GLCanvas3D& canvas = *t.canvas;
         if (!is_live_canvas(t.canvas) || !canvas.get_wxglcanvas()->IsShownOnScreen())
-            throw ToolFailure("Plate icons are on the Prepare view; set_view {\"tab\": \"prepare\"} first");
+            throw ToolFailure("Plate icons are on the Prepare view; view_set {\"tab\": \"prepare\"} first");
         if (o.button == "middle" || o.double_click || o.at_point)
             throw ToolFailure("A plate icon takes a single left or right click");
         if (canvas.is_layers_editing_enabled())
             throw ToolFailure("Plate icons take no clicks while variable layer height is being edited; close it with "
-                              "ui_click {\"target\": {\"gltoolbar\": \"layersediting\"}} first");
+                              "widget_click {\"target\": {\"gltoolbar\": \"layersediting\"}} first");
         if (const auto open = canvas.get_gizmos_manager().get_current_type(); open != GLGizmosManager::Undefined)
             throw ToolFailure("Close the " + gizmo_name(open) + " gizmo first: plate icons take no clicks while it is open");
         Plater&        plater = *wxGetApp().plater();
@@ -3124,7 +3253,7 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
             out["started"] = idle && !worker.is_idle();
             if (!out["started"].get<bool>() && arrange_stuck)
                 out["note"] = "The arrange icon does nothing after an arrange was cancelled or failed, until another arrange "
-                              "finishes; arrange with the arrange tool or run_action obj_arrange";
+                              "finishes; arrange with object_arrange";
         }
         return out;
     }
@@ -3133,20 +3262,23 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
 
     wxWindow* w = t.window.get();
     if (w == nullptr)
-        throw ToolFailure("The element is gone; take a new ui_snapshot");
-    if (!w->IsEnabled())
+        throw ToolFailure("The element is gone; call widget_list again");
+    // A control's update-UI handlers set its state at idle (Compare presets' Transfer), so they run first, as the next
+    // idle would: a click right after the change that enables the control finds it enabled, as a person's would.
+    w->UpdateWindowUI();
+    if (!check_part(w)->IsEnabled())
         throw ToolFailure("The element is disabled");
     scroll_into_view(w);
     if (t.page >= 0) {
         auto* book = dynamic_cast<wxBookCtrlBase*>(w);
         if (book == nullptr || t.page >= int(book->GetPageCount()))
-            throw ToolFailure("The tab is gone; take a new ui_snapshot");
+            throw ToolFailure("The tab is gone; call widget_list again");
         book->SetSelection(size_t(t.page)); // sends the page-changing and page-changed events
         return {{"clicked", t.name}, {"page", t.page}};
     }
     if (o.at_point && dynamic_cast<wxGLCanvas*>(w) == nullptr) {
         if (is_native_control(w))
-            throw ToolFailure("x/y clicks a point of a custom-drawn widget; this is a native control, so use ui_click without x/y");
+            throw ToolFailure("x/y clicks a point of a custom-drawn widget; this is a native control, so use widget_click without x/y");
         click_window(w, o);
         return {{"clicked", label_of(w)}, {"at", {o.x, o.y}}};
     }
@@ -3170,6 +3302,15 @@ json UiInspector::click(const UiTarget& t, const ClickOptions& o)
             c->SetValue(!c->GetValue());
             command(w, wxEVT_CHECKBOX, c->GetValue() ? 1 : 0);
             return {{"clicked", label_of(w)}, {"checked", c->GetValue()}};
+        }
+        // A labelled checkbox's check sends the panel's wxEVT_CHECKBOX once it toggles, as a click on it does. Its
+        // handler may close the dialog, so the reply is read first.
+        if (auto* check = dynamic_cast<wxBitmapToggleButton*>(check_part(w)); check != nullptr && check != w) {
+            const bool checked = !check->GetValue();
+            json       reply   = {{"clicked", label_of(w)}, {"checked", checked}};
+            check->SetValue(checked);
+            command(check, wxEVT_TOGGLEBUTTON, checked ? 1 : 0);
+            return reply;
         }
         if (auto* tb = dynamic_cast<wxBitmapToggleButton*>(w)) {
             tb->SetValue(!tb->GetValue());
@@ -3201,13 +3342,14 @@ json UiInspector::input(const UiTarget& t, const json& value, bool submit)
         wxWindow*                    list = t.window.get();
         const std::optional<ListRow> row  = list != nullptr ? find_row(*list, t.row_path, t.row_twin) : std::nullopt;
         if (!row)
-            throw ToolFailure("The row is gone; take a new ui_snapshot");
+            throw ToolFailure("The row is gone; call widget_list again");
         return input_row(*list, *row, t.column, value);
     }
     if (t.kind != UiTarget::Kind::Window || t.window.get() == nullptr)
-        throw ToolFailure("ui_input works on controls, list rows and ImGui fields");
+        throw ToolFailure("widget_set_value works on controls, list rows and ImGui fields");
     wxWindow* w = t.window.get();
-    if (!w->IsEnabled())
+    w->UpdateWindowUI(); // its state as the next idle sets it, as for a click
+    if (!check_part(w)->IsEnabled())
         throw ToolFailure("The control is disabled");
     scroll_into_view(w);
     const std::string text = value.is_string() ? value.get<std::string>() : value.is_boolean() ? (value.get<bool>() ? "1" : "0") : value.dump();
@@ -3217,7 +3359,7 @@ json UiInspector::input(const UiTarget& t, const json& value, bool submit)
         // An option, as a radio button, is unselected by selecting another; a click would only select it again.
         if (!want && checked_of(w) == 1 && (selector_option(w).selector != nullptr || dynamic_cast<wxRadioButton*>(w) != nullptr ||
                       dynamic_cast<Slic3r::GUI::RadioBox*>(w) != nullptr))
-            throw ToolFailure("An option is unselected by selecting another one; ui_input true on that one");
+            throw ToolFailure("An option is unselected by selecting another one; widget_set_value true on that one");
         if ((checked_of(w) == 1) != want)
             click(t, ClickOptions{});
         return {{"checked", checked_of(w) == 1}};
@@ -3272,7 +3414,7 @@ json UiInspector::input(const UiTarget& t, const json& value, bool submit)
         }
         return {{"value", into_u8(te->GetValue())}};
     }
-    throw ToolFailure("This element (" + short_class(w) + ") takes no input; use ui_click");
+    throw ToolFailure("This element (" + short_class(w) + ") takes no input; use widget_click");
 }
 
 // Sets an ImGui control the way a person does, chosen by its kind, and reads the value back.
@@ -3370,10 +3512,10 @@ json UiInspector::imgui_input(UiTarget t, const json& value, bool submit)
             }
         }
         if (field_kind == "slider" && (item.flags & ImGuiItemStatusFlags_Inputable) == 0)
-            throw ToolFailure("\"" + t.imgui_label + "\" is a slider that takes no typing and has no number field beside it; drag it with ui_mouse");
+            throw ToolFailure("\"" + t.imgui_label + "\" is a slider that takes no typing and has no number field beside it; drag it with mouse_gesture");
     }
     if (field_kind != "input" && field_kind != "multiline" && field_kind != "drag" && field_kind != "slider")
-        throw ToolFailure("\"" + t.imgui_label + "\" is a " + field_kind + ", which takes no typed value; use ui_click");
+        throw ToolFailure("\"" + t.imgui_label + "\" is a " + field_kind + ", which takes no typed value; use widget_click");
 
     // A Ctrl+click turns a slider or drag into a text field; an input field takes a plain click.
     ClickOptions focus;
@@ -3402,8 +3544,14 @@ json UiInspector::imgui_input(UiTarget t, const json& value, bool submit)
         key(&field, "Return", "");
     }
     const std::string shown = imgui_record(field).value;
+    // A field can show the edit it took in its own terms (the Move panel's Object coordinates measure from the place
+    // the object moved to, an angle may read as an equal one) or bounded: what it shows is the reply, with the text
+    // typed beside it, and no error, which would have a caller make the edit again.
     if (!imgui_value_matches(shown, field_kind == "multiline" ? json(text) : value))
-        throw ToolFailure("\"" + t.imgui_label + "\" shows \"" + shown + "\" after typing \"" + text + "\"", {{"value", shown}});
+        return {{"value", shown},
+                {"typed", text},
+                {"note", "The field shows another value than the one typed: it shows the edit in its own terms or bounded it. Read the "
+                         "model back to see what changed."}};
     return {{"value", shown}};
 }
 
@@ -3412,10 +3560,10 @@ wxWindow* UiInspector::key_target(const UiTarget* t) const
     if (t != nullptr)
         return t->window.get();
     wxWindow* focus = wxWindow::FindFocus();
-    // Focus left in a window the tools don't see (the script runner) is no target for keys.
+    // Focus left in a window the tools don't see (the Run Script panel) is no target for keys.
     if (focus != nullptr && hidden_from_automation(focus))
         focus = nullptr;
-    if (wxDialog* top = m_service.modals().top())
+    if (wxDialog* top = m_modals.top())
         return focus != nullptr && owning_window(focus) == top ? focus : top;
     if (focus != nullptr)
         return focus;
@@ -3438,6 +3586,12 @@ json UiInspector::key(const UiTarget* t, const std::string& chord_text, const st
         for (GLCanvas3D* c : ui_canvases())
             if (c->get_wxglcanvas() == target)
                 canvas = c;
+    // The panels' shortcut handling reads the focus as the place keys are typed (the Design tab leaves
+    // them to a focused text field), and a real key comes from there. Without this, a key for the 3D
+    // view would be judged by wherever the focus was left, such as the field of a dialog that closed
+    // while the app was behind another.
+    if (canvas != nullptr)
+        focus_for_press(*canvas);
 
     auto deliver = [&](int key_code, int modifiers, wxChar uni) {
         auto make = [&](wxEventType type) {
@@ -3521,7 +3675,7 @@ json UiInspector::mouse(GLCanvas3D& canvas, const json& g, const std::string& ow
         if (p.is_array() && p.size() != 2)
             throw ToolFailure("A pixel is [x, y]");
         if (!p.is_array() && design)
-            throw ToolFailure("Points of the model name Prepare objects; on the Design view give x/y (cad_call query_topology gives faces)");
+            throw ToolFailure("Points of the model name Prepare objects; on the Design view give x/y (body_describe gives faces)");
         const wxPoint px = p.is_array() ? wxPoint(p[0].get<int>(), p[1].get<int>()) : target_pixel(canvas, p, check, tolerance);
         pixels.push_back({px.x, px.y});
         return px;
@@ -3533,12 +3687,12 @@ json UiInspector::mouse(GLCanvas3D& canvas, const json& g, const std::string& ow
     if (by_pixel)
         pixels.push_back({from.x, from.y});
     if (action == "drag") {
-        for (const json& p : g.value("path", json::array()))
+        for (const json& p : g.value("waypoints", json::array()))
             stops.push_back(pixel_of(p));
         if (g.contains("to"))
             stops.push_back(pixel_of(g["to"]));
         if (stops.empty())
-            throw ToolFailure("drag needs to or path");
+            throw ToolFailure("drag needs to or waypoints");
     }
     // A gesture that starts at a model point under an ImGui window or a notification would go to that
     // instead, so it is refused. A press held from before goes on to the scene wherever it moves, and
@@ -3548,7 +3702,7 @@ json UiInspector::mouse(GLCanvas3D& canvas, const json& g, const std::string& ow
         if (const std::string cover = covered_by(canvas, from); !cover.empty())
             throw ToolFailure("The model point at pixel (" + std::to_string(from.x) + ", " + std::to_string(from.y) + ") is under " + cover +
                               ", which would take the " + (action == "move" ? "pointer" : action == "wheel" ? "wheel" : "click") +
-                              "; turn or zoom the camera with set_view, or close it");
+                              "; turn or zoom the camera with view_set, or close it");
     // A painting gizmo takes a press only on the object it paints. One that misses falls through to the
     // canvas, which turns or pans the camera as the user's mouse settings say, and the stroke paints nothing.
     if ((action == "down" || action == "drag") && !design && dynamic_cast<GLGizmoPainterBase*>(canvas.get_gizmos_manager().get_current()) != nullptr &&
@@ -3558,8 +3712,8 @@ json UiInspector::mouse(GLCanvas3D& canvas, const json& g, const std::string& ow
         if (const auto hit = first_hit_on_stroke(canvas, from, stops))
             throw ToolFailure(missed + "The stroke first reaches the object at pixel (" + std::to_string(hit->x) + ", " +
                               std::to_string(hit->y) + "): start it there");
-        throw ToolFailure(missed + "Start the stroke on the object (at a model point, or a pixel inside its list_objects {\"screen\": true} "
-                                   "box that shows the object), and turn the camera with set_view camera or orbit");
+        throw ToolFailure(missed + "Start the stroke on the object (at a model point, or a pixel inside its object_list {\"screen\": true} "
+                                   "box that shows the object), and turn the camera with view_set camera or orbit");
     }
     json out{{"action", action}, {"canvas", canvas_name(&canvas)}, {"pixels", pixels}};
 
@@ -3694,6 +3848,10 @@ int UiInspector::arm_menu(const std::string& path)
     c.token = ++m_menu_tokens;
     c.path  = path;
     c.loop  = wxEventLoopBase::GetActive();
+    const auto window = std::find_if(m_menu_windows.rbegin(), m_menu_windows.rend(),
+                                     [&c](const MenuWindow& w) { return w.loop == c.loop && w.running; });
+    if (window != m_menu_windows.rend())
+        c.tool = window->tool;
     m_menu_captures.push_back(std::move(c));
     return m_menu_tokens;
 }
@@ -3751,10 +3909,13 @@ bool UiInspector::on_menu(wxMenu& menu, wxWindow& owner)
     const auto             window = std::find_if(m_menu_windows.rbegin(), m_menu_windows.rend(), [&](const MenuWindow& w) {
         return w.loop == loop && (w.running || now - w.ended <= kMenuWindowGrace);
     });
-    if (window == m_menu_windows.rend())
+    const auto capture = std::find_if(m_menu_captures.rbegin(), m_menu_captures.rend(), [loop](const MenuCapture& c) { return c.loop == loop; });
+    // A capture still waiting for its input's menu takes it however late the input's events run: on a
+    // busy machine a click's handler can run well after the window closed.
+    const bool waiting = capture != m_menu_captures.rend() && !capture->fired;
+    if (window == m_menu_windows.rend() && !waiting)
         return false; // no call is acting in this loop: a person's menu
-    const std::string tool    = window->tool;
-    const auto        capture = std::find_if(m_menu_captures.rbegin(), m_menu_captures.rend(), [loop](const MenuCapture& c) { return c.loop == loop; });
+    const std::string tool = window != m_menu_windows.rend() ? window->tool : capture->tool;
 
     // What wxWindowBase::PopupMenu() does before it shows a menu: the menu's wxEVT_UPDATE_UI handlers,
     // which find them through the invoking window, set each item's state as a person would see it.
@@ -3950,6 +4111,47 @@ const std::vector<GLToolbarItem*>& toolbar_items(GLToolbar& toolbar, bool* chang
     if (changed != nullptr)
         *changed = any;
     return toolbar.get_items();
+}
+
+void update_menu_ui(wxMenu& menu, wxWindow& frame)
+{
+    // A submenu opens from its parent, whose opening already ran the handlers of the whole tree.
+    menu_root(menu).UpdateUI(frame.GetEventHandler());
+}
+
+bool menu_item_reachable(const wxMenuItem& item)
+{
+    if (!item.IsEnabled())
+        return false;
+    const wxMenu* menu = item.GetMenu();
+    for (const wxMenu* parent = menu->GetParent(); parent != nullptr; menu = parent, parent = parent->GetParent())
+        for (const wxMenuItem* entry : parent->GetMenuItems())
+            if (entry->GetSubMenu() == menu && !entry->IsEnabled())
+                return false;
+    if (const wxMenuBar* bar = menu->GetMenuBar())
+        for (size_t i = 0; i < bar->GetMenuCount(); ++i)
+            if (bar->GetMenu(i) == menu)
+                return bar->IsEnabledTop(i);
+    return true;
+}
+
+json run_menu_item(wxMenuItem& item, wxWindow& frame, const std::string& path)
+{
+    wxMenu* const owner = item.GetMenu();
+    update_menu_ui(*owner, frame);
+    if (!menu_item_reachable(item))
+        throw ToolFailure("The menu item " + path + " is disabled");
+    int checked = -1;
+    if (item.IsCheckable()) {
+        item.Check(!item.IsChecked());
+        checked = item.IsChecked() ? 1 : 0;
+    }
+    if (!owner->SendEvent(item.GetId(), checked)) {
+        wxCommandEvent evt(wxEVT_MENU, item.GetId());
+        evt.SetInt(checked);
+        send(&frame, evt);
+    }
+    return {{"clicked", path}};
 }
 
 }}} // namespace Slic3r::GUI::Mcp

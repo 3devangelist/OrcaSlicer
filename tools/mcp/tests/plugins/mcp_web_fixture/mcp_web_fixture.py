@@ -10,12 +10,13 @@
 """The pages tools/mcp/test_web_ui.py drives through the MCP server's GUI tools.
 
 Side-load it into a test data directory (test_web_ui.py --install DATADIR does) and run its scripts
-from run_action: "MCP web fixture dialog" opens PAGE as a modal plugin dialog and writes what the
+from action_run: "MCP web fixture dialog" opens PAGE as a modal plugin dialog and writes what the
 page submits to stderr, "MCP web fixture window" opens it as a modeless window, and "MCP web fixture
 panel" docks a small page beside the 3D view (the Prepare tab). The dialog script's configuration UI (CONFIG_UI) is shown by
 the Plugins dialog in its sandboxed frame. Each page logs what its controls saw into <pre id="log">,
 which the test reads back. "MCP web fixture thread" starts a thread, for which the host asks the
-threading permission in its permission prompt.
+threading permission in its permission prompt. "MCP web fixture page" is a page among the main window's
+tabs (TAB_PAGE), which the Go to tab action shows by its id.
 """
 import json
 import sys
@@ -85,8 +86,7 @@ PAGE = r"""
 <button id="later" onclick="setTimeout(function () { var b = document.createElement('button'); b.id = 'made'; b.textContent = 'Made later'; document.body.appendChild(b); log('later ran'); }, 10)">Later</button>
 <button id="closer">Close through wx</button>
 <button id="closenow">Close at once</button>
-<button id="stallcancel" onclick="var t = Date.now(); while (Date.now() - t < 5000) {}">Cancel</button>
-<button id="slowshow" onclick="setTimeout(function () { var b = document.createElement('button'); b.textContent = 'Shown late'; b.onclick = function () { log('shown late clicked'); }; document.body.appendChild(b); }, 3500)">Slow show</button>
+<button id="stallcancel" onclick="var t = Date.now(); while (Date.now() - t < 10000) {}">Cancel</button>
 <button id="submit" onclick="orca.submit({name: document.getElementById('name').value, colour: document.getElementById('colour').value})">Submit</button>
 <button id="nothing">Nothing</button>
 <select id="extras" aria-label="Extras"><option>One</option></select>
@@ -150,7 +150,7 @@ PAGE = r"""
 </script>
 """
 
-# Its Content-Security-Policy forbids eval, which the page agent doesn't need and webview_eval may
+# Its Content-Security-Policy forbids eval, which the page agent doesn't need and webview_run_javascript may
 # (where the port holds injected scripts to the page's policy).
 PANEL = r"""
 <meta http-equiv="Content-Security-Policy" content="script-src 'unsafe-inline'">
@@ -159,6 +159,13 @@ PANEL = r"""
 <canvas id="dock" width="60" height="30" aria-label="Dock pad" onpointerup="document.getElementById('ups').textContent += 'dock up\n'"></canvas>
 <pre id="log"></pre>
 <pre id="ups"></pre>
+<button id="closepanel" onclick="window.wx.postMessage(JSON.stringify({channel: 'orca', kind: 'close', data: null}))">Close panel</button>
+"""
+
+# A page among the main window's tabs, which the Go to tab action reaches by its id.
+TAB_PAGE = r"""
+<h3>Fixture page</h3>
+<p>A plugin's page among the main window's tabs.</p>
 """
 
 # Rewrite replaces every control with a new one, and Reload the frame's whole document, so refs to the
@@ -167,9 +174,9 @@ CONFIG_UI = r"""
 <div id="ui"></div>
 <button id="reload" onclick="location.reload()">Reload</button>
 <button class="twin" onclick="note('twin 1')">Refresh</button> <button class="twin" onclick="note('twin 2')">Refresh</button>
-<button id="break" onclick="breakFor(3000)">Break</button>
+<button id="break" onclick="breakUntilSearched()">Break</button>
 <button id="mute" onclick="mute()">Mute</button>
-<button id="stall" onclick="stallSoon()">Stall soon</button>
+<button id="stall" onclick="stallOnRelease()">Stall on release</button>
 <pre id="log"></pre>
 <script>
   function render(config) {
@@ -190,12 +197,20 @@ CONFIG_UI = r"""
   }
   function note(s) { document.getElementById('log').textContent += s + '\n'; }
   document.addEventListener('pointerup', function () { note('frame up'); });
-  // For a while every page agent call here fails (it reads styles to walk the page), as on a page
-  // that breaks what the agent uses.
-  function breakFor(ms) {
-    var styles = window.getComputedStyle;
+  // Every page agent call here fails until the next search has (it reads styles to walk the page), as
+  // on a page that breaks what the agent uses. Broken until then rather than for a time, so the search
+  // meets it however slowly the machine runs.
+  function breakUntilSearched() {
+    var styles = window.getComputedStyle, agent = window.__orcaMcp, call = agent.call;
     window.getComputedStyle = function () { throw new Error('styles broken by the page'); };
-    setTimeout(function () { window.getComputedStyle = styles; }, ms);
+    agent.call = function (req) {
+      var reply = call.apply(this, arguments);
+      if (req.op === 'find') {
+        agent.call = call;
+        window.getComputedStyle = styles;
+      }
+      return reply;
+    };
   }
   // From then on the frame answers none of the page's relayed requests, as a frame that hangs on its
   // own does (a busy frame here shares the page's thread, so it would hold the page too). The bridge
@@ -203,9 +218,18 @@ CONFIG_UI = r"""
   function mute() {
     window.parent = {};
   }
-  // Busy for 4 s from 3 s on, time enough to leave a press here first.
-  function stallSoon() {
-    setTimeout(function () { var t = Date.now(); while (Date.now() - t < 4000) {} }, 3000);
+  // The next release that reaches the frame finds it busy until half a second past that release's own
+  // deadline, so the release is given up and, taken late, refused. Busy because it was asked rather than
+  // on a timer, so a press can be left here first and the release always meets a busy frame.
+  function stallOnRelease() {
+    var agent = window.__orcaMcp, call = agent.call;
+    agent.call = function (req) {
+      if (req.op === 'release') {
+        agent.call = call;
+        while (Date.now() < req.expires + 500) {}
+      }
+      return call.apply(this, arguments);
+    };
   }
   render(window.orca.getConfig() || {});
 </script>
@@ -268,8 +292,21 @@ class FixturePanel(orca.script.ScriptPluginCapabilityBase):
 
     def execute(self):
         if self.panel is None:
-            self.panel = orca.host.ui.create_dock_panel(html=PANEL, title="MCP web fixture panel", width=260, height=200, dock="right")
+            self.panel = orca.host.ui.create_dock_panel(html=PANEL, title="MCP web fixture panel", width=260, height=200,
+                                                        on_close=self.closed, dock="right")
         return orca.ExecutionResult.success("opened")
+
+    def closed(self):
+        # The panel's Close panel button closes it, so the next run of the action opens a new one.
+        self.panel = None
+
+
+class FixturePage(orca.pages.PagesPluginCapabilityBase):
+    def get_name(self):
+        return "MCP web fixture page"
+
+    def get_ui(self):
+        return TAB_PAGE
 
 
 @orca.plugin
@@ -279,3 +316,4 @@ class FixturePackage(orca.base):
         orca.register_capability(FixtureWindow)
         orca.register_capability(FixtureThread)
         orca.register_capability(FixturePanel)
+        orca.register_capability(FixturePage)

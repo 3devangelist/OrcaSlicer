@@ -1,6 +1,8 @@
 #include "VideoOverlay.hpp"
 
-#include "McpScriptSummary.hpp"
+#include "McpReplaySummary.hpp"
+
+#include "slic3r/GUI/NativeCommands.hpp"
 
 #include <algorithm>
 #include <array>
@@ -392,8 +394,8 @@ bool encode_jpeg(const uint8_t* rgb, int width, int height, int stride, int qual
     job->info.input_components = 3;
     job->info.in_color_space   = JCS_RGB;
     jpeg_set_defaults(&job->info);
-    jpeg_set_quality(&job->info, quality, TRUE);
-    jpeg_start_compress(&job->info, TRUE);
+    jpeg_set_quality(&job->info, quality, true);
+    jpeg_start_compress(&job->info, true);
     for (int y = 0; y < height; ++y) {
         JSAMPROW row = const_cast<JSAMPROW>(rgb + std::size_t(y) * std::size_t(stride));
         jpeg_write_scanlines(&job->info, &row, 1);
@@ -435,15 +437,16 @@ double fade(CaptionBoard::Clock::duration since, CaptionBoard::Clock::duration l
 
 } // namespace
 
-void CaptionBoard::call_started(uint64_t id, std::string title, std::string detail, Clock::time_point)
+void CaptionBoard::call_started(uint64_t id, std::string title, std::string detail, Clock::time_point, std::string context)
 {
     Call c;
-    c.id     = id;
-    c.title  = std::move(title);
-    c.detail = std::move(detail);
+    c.id      = id;
+    c.title   = std::move(title);
+    c.context = std::move(context);
+    c.detail  = std::move(detail);
     m_calls.push_back(std::move(c));
     // A burst of quick calls, all lingering at once: the oldest finished ones go. Running calls stay, so a
-    // script still running shows again once its steps have faded; they are few (a script and its step).
+    // replay still running shows again once its steps have faded; they are few (a replay and its step).
     while (m_calls.size() > 64) {
         const auto finished = std::find_if(m_calls.begin(), m_calls.end(), [](const Call& x) { return x.status != CaptionStatus::Running; });
         if (finished == m_calls.end())
@@ -478,9 +481,10 @@ std::optional<CaptionBoard::Line> CaptionBoard::current(Clock::time_point now)
         return std::nullopt;
     const Call& c = m_calls.back();
     Line        l;
-    l.id     = c.id;
-    l.title  = c.title;
-    l.detail = c.detail;
+    l.id      = c.id;
+    l.title   = c.title;
+    l.context = c.context;
+    l.detail  = c.detail;
     l.error  = c.status == CaptionStatus::Failed ? c.error : std::string();
     l.status = c.status;
     l.alpha  = c.status == CaptionStatus::Running ? 1. : fade(now - c.ended, kLinger);
@@ -548,9 +552,6 @@ std::string join(const std::vector<std::string>& parts)
 
 } // namespace
 
-namespace {
-
-// Every scalar under `value`, as text.
 void scalars(const json& value, std::vector<std::string>& out)
 {
     if (value.is_string())
@@ -562,7 +563,9 @@ void scalars(const json& value, std::vector<std::string>& out)
             scalars(v, out);
 }
 
-// The values of sensitive keys anywhere in `args` (set_settings' values, a per-variant entry's value).
+namespace {
+
+// The values of sensitive keys anywhere in `args` (settings_set's values, a per-variant entry's value).
 void sensitive_values(const json& args, std::vector<std::string>& out)
 {
     if (args.is_object()) {
@@ -578,47 +581,78 @@ void sensitive_values(const json& args, std::vector<std::string>& out)
     }
 }
 
-// What caption_detail() leaves out of `tool`'s caption on purpose.
+} // namespace
+
 std::vector<std::string> hidden_values(const std::string& tool, const json& args)
 {
     std::vector<std::string> out;
     sensitive_values(args, out);
     if (!args.is_object())
         return out;
-    if (tool == "ui_input") {
+    if (tool == "widget_set_value") {
         const json&       target = args.contains("target") ? args["target"] : json();
         const std::string option = target.is_object() ? str(target, "option") : std::string();
         if ((option.empty() || is_sensitive_key(option)) && args.contains("value"))
             scalars(args["value"], out);
     }
-    if (tool == "ui_key" && args.contains("text"))
+    if (tool == "keyboard_press" && args.contains("text"))
         scalars(args["text"], out);
-    if (tool == "webview_eval")
+    if (tool == "webview_run_javascript")
         scalars(args, out);
     return out;
 }
 
-} // namespace
+json mask_hidden(json value, std::vector<std::string> hidden)
+{
+    // Longest first, so a value inside another goes with it.
+    std::sort(hidden.begin(), hidden.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+    hidden.erase(std::remove(hidden.begin(), hidden.end(), std::string()), hidden.end());
+    // What is taken out of longer text, each value as it is and as text that dumps JSON writes it ("a\"b" for a"b), from
+    // three characters on: a shorter one would take out pieces of unrelated text.
+    std::vector<std::string> forms;
+    for (const std::string& value : hidden)
+        if (value.size() >= 3) {
+            const std::string quoted = json(value).dump(-1, ' ', false, json::error_handler_t::replace);
+            forms.push_back(quoted.substr(1, quoted.size() - 2));
+            forms.push_back(value);
+        }
+    const std::function<void(json&)> walk = [&](json& v) {
+        if (v.is_object()) {
+            for (auto& [key, member] : v.items()) {
+                if (is_sensitive_key(key) && !member.is_null())
+                    member = kMask;
+                else
+                    walk(member);
+            }
+        } else if (v.is_array()) {
+            for (json& item : v)
+                walk(item);
+        } else if (v.is_string()) {
+            std::string& text = v.get_ref<std::string&>();
+            if (std::find(hidden.begin(), hidden.end(), text) != hidden.end()) {
+                v = kMask;
+                return;
+            }
+            for (const std::string& form : forms)
+                for (std::size_t at = text.find(form); at != std::string::npos; at = text.find(form, at + kMask.size()))
+                    text.replace(at, form.size(), kMask);
+        } else if ((v.is_number() || v.is_boolean()) && !hidden.empty()) {
+            if (std::find(hidden.begin(), hidden.end(), v.dump()) != hidden.end())
+                v = kMask;
+        }
+    };
+    walk(value);
+    return value;
+}
 
 std::string caption_error(const std::string& tool, const json& args, const std::string& error)
 {
-    std::vector<std::string> hidden = hidden_values(tool, args);
-    // Longest first, so a value inside another goes with it.
-    std::sort(hidden.begin(), hidden.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
-    std::string out = error;
-    for (const std::string& value : hidden) {
-        if (value.empty())
-            continue;
-        if (value.size() < 3)
+    const std::vector<std::string> hidden = hidden_values(tool, args);
+    // A value too short to take out of other text safely leaves the error out.
+    for (const std::string& value : hidden)
+        if (!value.empty() && value.size() < 3)
             return {};
-        // As it is, and as an error that dumps JSON writes it ("a\"b" for a"b).
-        const std::string quoted  = json(value).dump();
-        const std::string escaped = quoted.substr(1, quoted.size() - 2);
-        for (const std::string& form : {escaped, value})
-            for (std::size_t at = out.find(form); at != std::string::npos; at = out.find(form, at + 9))
-                out.replace(at, form.size(), "\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2");
-    }
-    return out;
+    return mask_hidden(json(error), hidden).get<std::string>();
 }
 
 std::string shorten(const std::string& text, std::size_t limit)
@@ -636,7 +670,7 @@ std::string caption_detail(const std::string& tool, const json& args)
 {
     if (!args.is_object())
         return {};
-    if (tool == "ui_input") {
+    if (tool == "widget_set_value") {
         std::string out = target_text(args.value("target", json()));
         // Only a setting field's value: a field found by its label, or a ref not yet resolved, may be a
         // password box.
@@ -646,31 +680,31 @@ std::string caption_detail(const std::string& tool, const json& args)
             out += " = " + scalar_text(args["value"]);
         return out;
     }
-    if (tool == "ui_key") {
+    if (tool == "keyboard_press") {
         // Typed text shows as keys in the input caption, masked where it goes into a password field.
         const std::string keys   = str(args, "keys");
         const std::string target = target_text(args.value("target", json()));
         return keys.empty() ? target : (target.empty() ? keys : keys + " - " + target);
     }
-    if (tool == "ui_click" || tool == "ui_mouse" || tool == "dialog_respond") {
+    if (tool == "widget_click" || tool == "mouse_gesture" || tool == "dialog_answer") {
         std::string out = target_text(args.value("target", json()));
-        if (tool == "ui_mouse")
+        if (tool == "mouse_gesture")
             out = str(args, "action");
-        if (tool == "dialog_respond")
+        if (tool == "dialog_answer")
             out = str(args, "button");
         if (const std::string item = str(args, "popup_item"); !item.empty())
             out += (out.empty() ? "" : " > ") + path_text(item);
         return out;
     }
-    if (tool == "webview_eval")
-        return {}; // a script's text may carry anything
+    if (tool == "webview_run_javascript")
+        return {}; // the code may carry anything
     if (args.contains("values") && args["values"].is_object()) {
         std::vector<std::string> pairs;
         for (const auto& [key, value] : args["values"].items())
-            pairs.push_back(key + " = " + (is_sensitive_key(key) ? std::string("\xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2") : scalar_text(value)));
+            pairs.push_back(key + " = " + (is_sensitive_key(key) ? kMask : scalar_text(value)));
         return join(pairs);
     }
-    const json what = describe_call(tool, args);
+    const json what = describe_call(NativeCommands::instance(), tool, args);
     if (!what.is_object())
         return {};
     const std::string kind = str(what, "kind");
@@ -681,8 +715,13 @@ std::string caption_detail(const std::string& tool, const json& args)
                 parts.push_back(p.get<std::string>());
         return join(parts);
     }
-    if (kind == "command")
-        return str(what, "key") + (what.contains("param") ? " " + scalar_text(what["param"]) : "");
+    if (kind == "command") {
+        std::vector<std::string> args;
+        for (const json& a : what.value("args", json::array()))
+            if (a.is_string())
+                args.push_back(a.get<std::string>());
+        return str(what, "key") + (args.empty() ? "" : " " + join(args));
+    }
     if (kind == "plates") {
         const json& plates = what["plates"];
         if (plates.is_array()) {

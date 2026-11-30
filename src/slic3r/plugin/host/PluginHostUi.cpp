@@ -90,7 +90,7 @@ CallablePtr make_holder(py::object obj)
 }
 
 // The script run the calling code's UI belongs to: the run bound to the thread when it owns its UI (a person's or an
-// agent's script). None for a plugin's code, a plugin's run_python included, whose UI belongs to the plugin as always.
+// agent's script). None for a plugin's code, a plugin's script_run included, whose UI belongs to the plugin as always.
 std::shared_ptr<PythonRunScope> owning_run()
 {
     const PythonRunBinding& binding = current_python_run();
@@ -118,7 +118,7 @@ void ensure_ui_open(const std::shared_ptr<PythonRunScope>& run)
 
 // Calls `call` under the GIL. A script run's callback runs inside that run (its identity, its UI owner, its thread
 // attribution), counted as one of its active callbacks so the run waits for it, and does nothing once the run's UI has
-// closed. A callback runs on the UI thread, so it calls no tools (call_tool refuses a Callback binding).
+// closed. A callback runs on the UI thread, so it calls no tools (call_tool() refuses a Callback binding).
 template<typename Call>
 void call_in_run(const std::shared_ptr<PythonRunScope>& run, Call&& call)
 {
@@ -259,6 +259,17 @@ public:
                 ++it;
             }
         }
+        return out;
+    }
+    // The plugin's windows, left registered.
+    std::vector<std::pair<int, wxWindow*>> windows_for_plugin(const std::string& plugin_key)
+    {
+        std::lock_guard<std::mutex>            lk(m_mtx);
+        std::vector<std::pair<int, wxWindow*>> out;
+        for (const auto& [id, owner] : m_owners)
+            if (owner == plugin_key)
+                if (auto it = m_resources.find(id); it != m_resources.end())
+                    out.emplace_back(id, it->second);
         return out;
     }
     void bind_callback(const CallablePtr& callback, const std::string& plugin_key)
@@ -919,6 +930,26 @@ void PluginHostUi::close_windows_for_plugin(const std::string& plugin_key)
         teardown();
     else if (!app_closing())
         GUI::wxGetApp().CallAfter(teardown);
+}
+
+void PluginHostUi::end_run_modals(const std::string& owner)
+{
+    if (wxTheApp == nullptr)
+        return;
+    auto end_modals = [owner]() {
+        for (const auto& [id, window] : UiRegistry::instance().windows_for_plugin(owner)) {
+            if (auto* message = dynamic_cast<GUI::MessageDialog*>(window))
+                message->EndModal(wxID_CANCEL); // its modal call unregisters it
+            else if (auto* dialog = dynamic_cast<GUI::WebDialog*>(window); dialog != nullptr && dialog->IsModal()) {
+                UiRegistry::instance().remove(id);
+                GUI::WebDialog::destroy_silently(dialog);
+            }
+        }
+    };
+    if (wxIsMainThread())
+        end_modals();
+    else if (!app_closing())
+        GUI::wxGetApp().CallAfter(end_modals);
 }
 
 void PluginHostUi::close_run_windows(const std::string& owner)

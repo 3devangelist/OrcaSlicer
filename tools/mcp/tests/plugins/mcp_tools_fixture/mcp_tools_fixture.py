@@ -9,14 +9,16 @@
 # ///
 """The plugin tools/mcp/test_plugin_tools.py drives to check a plugin's calls into the MCP tools.
 
-Side-load it into a test data directory (test_plugin_tools.py does) and run its scripts from run_action.
+Side-load it into a test data directory (test_plugin_tools.py does) and run its scripts from action_run.
 Each script writes what happened to out_<name>.json in the plugin's storage folder, which the test reads back:
-{"ok": true, "result": ...} or {"ok": false, "error": "...", "details": ...}. It asks for the tools
-permission unless ORCA_MCP_TOOLS_FIXTURE_ASK is 0. "call" calls get_state,
+{"ok": true, "result": ...} or {"ok": false, "error": "...", "details": ...}. "call" calls app_state,
 "thread" calls it from a thread the script starts, "rule" registers an auto-answer rule, "export" asks for
-export_script, which a plugin is refused, and "handle" opens a progress dialog and keeps its handle in
-HANDLE, for a script to find and use. The plugin also offers the operation "measure", which
-doubles its argument a.
+replay_export, which a plugin is refused, "handle" opens a progress dialog and keeps its handle in
+HANDLE, for a script to find and use, and "record" starts a one-second recording into fixture.mkv in the
+storage folder and records the final result. The plugin also offers the operation "measure", which
+doubles its argument a, and its first capability adds a line to new_projects.txt in the storage folder
+for each NewProject event it is sent. It declares no permissions: the test seeds its grants, the tools
+permission among them.
 """
 import json
 import os
@@ -42,7 +44,7 @@ def call_from_thread():
 
     def work():
         try:
-            seen["ready"] = orca.host.tools.call("get_state").get("ready")
+            seen["ready"] = orca.host.tools.call("app_state").get("ready")
         except Exception as e:
             seen["error"] = f"{type(e).__name__}: {e}"
 
@@ -59,7 +61,12 @@ class CallTool(orca.script.ScriptPluginCapabilityBase):
         return "MCP tools fixture call"
 
     def execute(self):
-        return record("call", lambda: orca.host.tools.call("get_state").get("ready"))
+        return record("call", lambda: orca.host.tools.call("app_state").get("ready"))
+
+    def on_lifecycle_event(self, event, ctx):
+        if event == orca.LifecycleEvent.NewProject:
+            with open(os.path.join(orca.host.plugin.storage(), "new_projects.txt"), "a", encoding="utf-8") as f:
+                f.write("new\n")
 
 
 class CallFromThread(orca.script.ScriptPluginCapabilityBase):
@@ -79,12 +86,12 @@ class SetRule(orca.script.ScriptPluginCapabilityBase):
         return record("rule", lambda: orca.host.tools.call("dialog_auto_answer", rules).get("scope"))
 
 
-class ExportScript(orca.script.ScriptPluginCapabilityBase):
+class ExportReplay(orca.script.ScriptPluginCapabilityBase):
     def get_name(self):
         return "MCP tools fixture export"
 
     def execute(self):
-        return record("export", lambda: orca.host.tools.call("export_script"))
+        return record("export", lambda: orca.host.tools.call("replay_export"))
 
 
 # The progress dialog the "handle" script opens; a script that finds it here uses it as the plugin can.
@@ -106,6 +113,23 @@ class HoldHandle(orca.script.ScriptPluginCapabilityBase):
         return record("handle", create)
 
 
+def start_recording():
+    path = os.path.join(orca.host.plugin.storage(), "fixture.mkv")
+    reply = orca.host.tools.call("recording_start", {"save_path": path, "overwrite": True, "max_seconds": 1})
+    # A start that outlives its reply budget comes back as a job: its final result says whether it started.
+    if reply.get("status") == "running":
+        reply = orca.host.tools.call("app_wait", {"for": "job", "job": reply["job"]})
+    return reply
+
+
+class Record(orca.script.ScriptPluginCapabilityBase):
+    def get_name(self):
+        return "MCP tools fixture record"
+
+    def execute(self):
+        return record("record", start_recording)
+
+
 def measure(args):
     return {"twice": args.get("a", 0) * 2}
 
@@ -113,11 +137,7 @@ def measure(args):
 @orca.plugin
 class FixturePackage(orca.base):
     def register_capabilities(self):
-        # The prompt for it opens while the app starts, before MCP can answer it, so the test that checks a
-        # plugin without the permission sets ORCA_MCP_TOOLS_FIXTURE_ASK=0 and the plugin does not ask.
-        if os.environ.get("ORCA_MCP_TOOLS_FIXTURE_ASK", "1") != "0":
-            orca.request_permissions(tools=True)
         orca.register_operation("measure", "Doubles a.", {"type": "object", "properties": {"a": {"type": "number"}}}, measure,
                                 changes=False)
-        for capability in (CallTool, CallFromThread, SetRule, ExportScript, HoldHandle):
+        for capability in (CallTool, CallFromThread, SetRule, ExportReplay, HoldHandle, Record):
             orca.register_capability(capability)

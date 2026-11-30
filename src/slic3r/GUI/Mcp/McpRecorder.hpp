@@ -1,9 +1,11 @@
 #pragma once
 
 #include "McpCore.hpp"
-#include "McpTypes.hpp"
 #include "VideoEncode.hpp"
 #include "VideoOverlay.hpp"
+
+#include "slic3r/GUI/CommandCatalog.hpp"
+#include "slic3r/GUI/CommandTypes.hpp"
 
 #include <boost/filesystem/path.hpp>
 #include <nlohmann/json.hpp>
@@ -31,7 +33,8 @@ class GLCanvas3D;
 
 namespace Mcp {
 
-class McpService;
+class AutomationRuntime;
+class ModalTracker;
 struct Recording;
 
 // `font` resized so that a memory DC, which caption text is drawn in, draws a line of it `line_height`
@@ -41,10 +44,10 @@ wxFont font_with_line_height(const wxFont& font, int line_height);
 // the coverage. Null for no text. UI thread.
 std::shared_ptr<const TextMask> render_text(const std::string& text, const wxFont& font, int max_width);
 
-// start_recording's arguments.
+// recording_start's arguments.
 struct RecordingOptions
 {
-    std::string             target = "window"; // window | canvas
+    std::string             target = "main";   // main | canvas
     int                     fps         = 10;
     int                     max_dim     = 1920;
     int                     quality     = 80;
@@ -52,8 +55,8 @@ struct RecordingOptions
     bool                    captions    = false; // the current tool call's caption
     bool                    pointer     = false; // the pointer highlighted, its clicks rippling
     boost::filesystem::path path;
-    std::string             owner; // the job of the script that started it, "" for a client, kPersonOwner
-    // encode_recording's arguments, path included, for the stop_recording that reports this recording to run;
+    std::string             owner; // the job of the run (a replay or a script) that started it, "" for a client, kPersonOwner
+    // recording_encode's arguments, path included, for the recording_stop that reports this recording to run;
     // null for none.
     nlohmann::json encode;
     // Runs on the UI thread once the recording ends, while its file is still being closed, with the reason it
@@ -61,7 +64,7 @@ struct RecordingOptions
     std::function<void(const std::string& reason)> ended;
 };
 
-// The owner of a recording the person started from the app's own commands: neither a script's end nor the
+// The owner of a recording the person started from the app's own commands: neither a run's end nor the
 // endpoint closing ends it. Job ids never take this form.
 inline constexpr const char* kPersonOwner = "person";
 
@@ -69,14 +72,16 @@ inline constexpr const char* kPersonOwner = "person";
 // the pointer highlighted when asked for. At most one recording at a time. The UI thread captures a frame
 // per tick of a timer (the main window with the modal dialogs on it, or the 3D view shown); everything
 // after that, scaling, drawing the captions, JPEG and the file, runs on a RecordingSink's threads. A
-// recording ends when stopped, at its time limit, when the script that started it ends, when the
+// recording ends when stopped, at its time limit, when the replay or script that started it ends, when the
 // endpoint closes for a client's, on a write error and at exit; the sink then finalizes the file on its
 // own threads, so ending it needs no UI round trip. Created and destroyed on the UI thread with the
-// service; the CallObserver methods come from call threads.
+// runtime; the CallObserver methods come from call threads.
 class McpRecorder : public CallObserver
 {
 public:
-    explicit McpRecorder(McpService& service);
+    // `post_ui` queues a function on the UI thread; nothing runs once the app is gone.
+    McpRecorder(ModalTracker& modals, std::function<uint64_t()> ui_generation, std::function<bool()> suspended,
+                std::function<void(std::function<void()>)> post_ui);
     ~McpRecorder() override;
     McpRecorder(const McpRecorder&)            = delete;
     McpRecorder& operator=(const McpRecorder&) = delete;
@@ -91,25 +96,33 @@ public:
     void capture_now();
     // Any thread. Ends the recording, if one runs, for `reason`; returns without waiting for its file.
     void end(const std::string& reason);
-    // Any thread. Notes that the script `owner` (a job) has ended, so a start of its that runs later is
-    // refused; end_owned_by() notes it too. Call it before the script's scope goes away.
+    // Any thread. Notes that the run `owner` (a job) has ended, so a start of its that runs later is
+    // refused; end_owned_by() notes it too. Call it before the run's scope goes away.
     void owner_ended(const std::string& owner);
-    // Any thread. Whether a script in `ancestry` (a call's job chain) has ended: a call from it is no client's.
+    // Any thread. The scope `owner` was opened again (a plugin's, after it loaded again or got the tools back):
+    // its starts are accepted again.
+    void owner_reopened(const std::string& owner);
+    // Any thread. Whether a run in `ancestry` (a call's job chain) has ended: a call from it is no client's.
     bool owner_ended_in(const std::vector<std::string>& ancestry) const;
     // Any thread. Ends the recording `owner` started ("" for a client's), and with `wait`, waits up to 30 s
     // for its file to be closed. Returns the path of a file still being written after that wait.
     std::optional<std::string> end_owned_by(const std::string& owner, const std::string& reason, bool wait);
-    // stop_recording: ends the running recording and waits for its file, or takes the result of the last
+    // recording_stop: ends the running recording and waits for its file, or takes the result of the last
     // one that ended on its own, once. Null when there is none. `encode` gets the recording's
     // RecordingOptions::encode.
     nlohmann::json stop_and_report(std::chrono::milliseconds timeout, nlohmann::json& encode);
-    // get_state's recording: {path, target, seconds, frames} while one runs, else null.
+    // app_state's recording: {path, target, seconds, frames} while one runs, else null.
     nlohmann::json state() const;
     // A recording is being written or finalized.
     bool active() const;
     // Any thread. Waits up to `timeout` for the recording at `path` to have its file closed; true once it has,
     // or when that recording is not the latest, since another starts only after it is closed.
     bool wait_closed(const boost::filesystem::path& path, std::chrono::milliseconds timeout) const;
+    // Any thread. Encodes a recording once its file is closed: recording_encode with `args` as an unjournaled job,
+    // which `runtime` follows to its end before posting `done` its result on the UI thread. The job is cancelled
+    // like any encode (job_cancel {job}, the runtime's stop), and `done` is not called once the runtime stops.
+    // False when the runtime is not started or is stopping, or when the system cannot start a thread.
+    bool encode_when_closed(AutomationRuntime& runtime, nlohmann::json args, std::function<void(const ToolResult&)> done);
     // The files recordings and encodes use; shared with the sinks' finalizers.
     const std::shared_ptr<RecordingFiles>& files() const { return m_files; }
 
@@ -121,7 +134,8 @@ public:
     // still queued and leaves the rest to the sink's threads.
     void shutdown(std::chrono::milliseconds timeout);
 
-    void call_started(uint64_t call, const ToolDef& def, const nlohmann::json& args, const std::string& parent) override;
+    void call_started(uint64_t call, const NativeCommand& command, const nlohmann::json& args, const std::string& parent,
+                      const std::string& job, const nlohmann::json& origin) override;
     void call_args(uint64_t call, const nlohmann::json& args) override;
     void call_ended(uint64_t call, const ToolResult& result) override;
 
@@ -151,8 +165,13 @@ private:
     void update_indicator() const;
     nlohmann::json report(Recording& rec) const;
 
-    McpService&                     m_service;
-    std::shared_ptr<RecordingFiles> m_files = std::make_shared<RecordingFiles>();
+    // The modal dialogs a capture draws over the main window.
+    ModalTracker&                              m_modals;
+    // The UI generation a kept canvas frame belongs to, and whether the main window is being rebuilt.
+    std::function<uint64_t()>                  m_ui_generation;
+    std::function<bool()>                      m_suspended;
+    std::function<void(std::function<void()>)> m_post_ui;
+    std::shared_ptr<RecordingFiles>            m_files = std::make_shared<RecordingFiles>();
 
     mutable std::mutex         m_mutex;
     std::shared_ptr<Recording> m_rec; // the latest recording, running, ending or finished
@@ -164,7 +183,7 @@ private:
         std::vector<nlohmann::json> args;
     };
     std::map<uint64_t, Captioned> m_captioned;
-    // Scripts whose end end_owned_by() has seen: a start of theirs that runs later is refused. Job ids are
+    // Runs whose end end_owned_by() has seen: a start of theirs that runs later is refused. Job ids are
     // never reused.
     std::set<std::string> m_ended_owners;
 

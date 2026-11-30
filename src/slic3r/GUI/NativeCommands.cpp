@@ -1,57 +1,67 @@
 #include "NativeCommands.hpp"
+#include "NativeCommandMenuItems.hpp"
 
+#include "ActionIds.hpp"
 #include "calib_dlg.hpp"
 #include "Camera.hpp"
+#include "CommandCatalog.hpp"
+#include "CommandTypes.hpp"
 #include "CreatePresetsDialog.hpp"
 #include "DailyTips.hpp"
-#include "GCodeViewer.hpp"
 #include "GLCanvas3D.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "GUI_Factories.hpp"
-#include "GUI_ObjectList.hpp"
 #include "Gizmos/GLGizmoSVG.hpp"
 #include "Gizmos/GLGizmosManager.hpp"
 #include "I18N.hpp"
 #include "Shortcuts.hpp"
-#include "IMSlider.hpp"
-#include "Jobs/Job.hpp"
-#include "Jobs/Worker.hpp"
 #include "MainFrame.hpp"
-#include "ObjectDataViewModel.hpp"
+#include "AgentActivityPanel.hpp"
+#include "RunScriptPanel.hpp"
 #include "NetworkTestDialog.hpp"
+#include "Operations/ExportOps.hpp"
+#include "Operations/ObjectOps.hpp"
+#include "Operations/Outcome.hpp"
+#include "Operations/PlateOps.hpp"
+#include "Operations/PluginOps.hpp"
+#include "Operations/PresetOps.hpp"
+#include "Operations/PrinterOps.hpp"
+#include "Operations/ProjectOps.hpp"
 #include "Plater.hpp"
 #include "PluginsDialog.hpp"
-#include "PartPlate.hpp"
-#include "PlateSettingsDialog.hpp"
 #include "RecordingDialog.hpp"
 #include "Preferences.hpp"
 #include "SceneBenchmark.hpp"
+#include "Selection.hpp"
 #include "format.hpp"
 #include "DeviceCore/DevManager.h"
+#include "Mcp/McpArguments.hpp"
 #include "Mcp/McpPaths.hpp"
+#include "Mcp/McpPersonContext.hpp"
 #include "Mcp/McpRecorder.hpp"
-#include "Mcp/McpService.hpp"
-#include "Mcp/McpTypes.hpp"
+#include "Mcp/McpTargets.hpp"
+#include "Mcp/AutomationRuntime.hpp"
+#include "Mcp/McpTools.hpp"
+#ifdef SLIC3R_CAD
+#include "CAD/DesignPanel.hpp"
+#include "Mcp/McpToolsDesign.hpp"
+#endif
 #include "Mcp/RecordingSettings.hpp"
 #include "Mcp/ScreenCapture.hpp"
+#include "Mcp/UiInvoker.hpp"
 #include "Mcp/VideoEncode.hpp"
 #include "NotificationManager.hpp"
 
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/Config.hpp"
-#include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/Preset.hpp"
-#include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Utils.hpp"
-#include <boost/algorithm/string/classification.hpp>
-#include <boost/algorithm/string/constants.hpp>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/predicate.hpp>
-#include <boost/algorithm/string/split.hpp>
-#include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
+#include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
 #include <functional>
 #include <initializer_list>
@@ -59,33 +69,35 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <charconv>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include "libslic3r/libslic3r.h"
+#include <iterator>
 #include <memory>
+#include <mutex>
 #include "slic3r/GUI/ActionRegistry.hpp"
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
-#include <system_error>
-#include <tuple>
 #include <utility>
 
 #include <vector>
-#include <wx/dataview.h>
+#include <wx/app.h>
+#include <wx/defs.h>
 #include <wx/filedlg.h>
 #include <wx/gdicmn.h>
 #include <wx/image.h>
 #include <wx/string.h>
 #include <wx/utils.h>
 
-class wxWindow;
-
 namespace Slic3r { namespace GUI {
+
+using nlohmann::json;
 
 namespace {
 
@@ -106,144 +118,115 @@ void ensure_3d_view(Plater* plater)
     }
 }
 
-// Object op guard + run: object ops read the Prepare canvas selection, so ensure that view first so
-// a launch from another tab doesn't report a spuriously empty selection.
-AppActionRunResult object_op(Plater* plater, bool (*ok)(Plater*), void (*op)(Plater*))
-{
-    if (!plater)
-        return {AppActionRunResult::Level::Info, _L("Open the 3D view first."), false};
-    ensure_3d_view(plater);
-    if (!ok(plater))
-        return {AppActionRunResult::Level::Info, _L("Select an object first."), false};
-    op(plater);
-    return {AppActionRunResult::Level::Success};
-}
+using NativeCommands::refused;
 
-// Arrange and orient as the toolbar runs them: on every plate, in the background. Plater::can_arrange()
-// is false with no objects or while another job runs, and each gets its own message.
-AppActionRunResult arrange_op(Plater* plater, void (*op)(Plater*), const wxString& no_objects)
+// The action of `command` that collects a value whose call `args` is: the action's args and the value, under its
+// input_arg (or its input where it has none), and nothing else; nullptr when none is.
+const json* action_with_input(const NativeCommand& command, const json& args)
 {
-    if (!plater)
-        return {AppActionRunResult::Level::Info, _L("Open the 3D view first."), false};
-    ensure_3d_view(plater);
-    if (plater->model().objects.empty())
-        return {AppActionRunResult::Level::Info, no_objects, false};
-    if (!plater->get_ui_job_worker().is_idle())
-        return {AppActionRunResult::Level::Info, _L("Wait for the running background job to finish."), false};
-    // A plate's Arrange or Auto Rotate icon leaves the plate-only state behind.
-    plater->set_prepare_state(Job::PREPARE_STATE_DEFAULT);
-    op(plater);
-    return {AppActionRunResult::Level::Success};
-}
-
-// The object list, once the Prepare view is shown; the object structure commands act on its selected
-// rows, as the context menu items they stand for do.
-ObjectList* object_list_in_3d_view()
-{
-    Plater*     plater = wxGetApp().plater();
-    ObjectList* list   = wxGetApp().obj_list();
-    if (plater == nullptr || list == nullptr)
+    if (!command.actions.is_array() || !args.is_object())
         return nullptr;
-    ensure_3d_view(plater);
-    return list;
-}
-
-// The object list's selected rows, or none unless every one is of one of `types` (ItemType bits).
-wxDataViewItemArray selected_rows(const ObjectList& list, int types)
-{
-    wxDataViewItemArray rows;
-    list.GetSelections(rows);
-    for (const wxDataViewItem& row : rows)
-        if ((list.GetModel()->GetItemType(row) & types) == 0)
-            return {};
-    return rows;
-}
-
-AppActionRunResult with_reply(const nlohmann::json& reply)
-{
-    AppActionRunResult r{AppActionRunResult::Level::Success};
-    r.reply = reply.dump();
-    return r;
-}
-
-// What an Order By left: the sorted plates' objects in their new order, and whether they run
-// descending (choosing the order the objects already have reverses it).
-AppActionRunResult ordered(Plater& plater, ObjectOrder order, bool all_plates)
-{
-    PartPlateList&         plates  = plater.get_partplate_list();
-    const ModelObjectPtrs& objects = plater.model().objects;
-    nlohmann::json         list    = nlohmann::json::array();
-    bool                   descending = false;
-    for (int plate = 0; plate < plates.get_plate_count(); ++plate) {
-        if (!all_plates && plate != plates.get_curr_plate_index())
+    for (const json& action : command.actions) {
+        const std::string input = action.value("input", std::string());
+        if (input.empty())
             continue;
-        std::vector<ModelObject*> on_plate;
-        for (size_t i = 0; i < objects.size(); ++i)
-            if (plates.find_instance(int(i), 0) == plate) {
-                on_plate.push_back(objects[i]);
-                list.push_back({{"object", i}, {"name", objects[i]->name}, {"plate", plate}});
-            }
-        std::vector<ModelObject*> ascending = on_plate;
-        sort_objects(ascending, order, false);
-        descending = descending || ascending != on_plate;
+        json rest = args;
+        if (rest.erase(action.value("input_arg", input)) == 1 && rest == action.at("args"))
+            return &action;
     }
-    return with_reply({{"order", list}, {"descending", descending}});
+    return nullptr;
 }
 
-// Jump the preview to a layer selected by a 0-100 percent of the layer range. The caller has already
-// switched to Preview (which may request a slice); if a slicer result is present the slider is
-// repositioned immediately, otherwise the jump is a no-op until the user re-slices.
-void go_to_layer(Plater* plater, const std::string& param)
+// Arrange as the toolbar runs it: on every unlocked plate, in the background. No objects and a running
+// job each get their own message.
+AppActionRunResult arrange_all(Plater* plater)
 {
     if (!plater)
-        return;
-    double pct = 50.0;
-    try {
-        pct = std::stod(param);
-    } catch (const std::exception&) {}
-    pct = std::clamp(pct, 0.0, 100.0);
-
-    GLCanvas3D* canvas = plater->get_current_canvas3D();
-    if (!canvas)
-        return;
-    GCodeViewer& viewer = canvas->get_gcode_viewer();
-    IMSlider* layers    = viewer.get_layers_slider();
-    IMSlider* moves     = viewer.get_moves_slider();
-    if (!layers || layers->GetMaxValue() <= 0)
-        return;
-
-    const double max = double(layers->GetMaxValue());
-    const int target = int(std::lround(pct / 100.0 * max));
-    layers->SetHigherValue(target);
-    if (layers->is_one_layer())
-        layers->SetLowerValue(target);
-    layers->set_as_dirty();
-    if (moves) {
-        moves->SetHigherValue(moves->GetMaxValue());
-        moves->set_as_dirty();
-    }
+        return {AppActionRunResult::Level::Info, _L("Open the 3D view first."), false};
+    if (const Ops::Outcome<Ops::Done> started = Ops::start_arrange({}); !started)
+        return refused(started.refusal(), AppActionRunResult::Level::Info);
+    return {AppActionRunResult::Level::Succeeded};
 }
 
-// The path a command was given, checked for reading (`output` false) or writing. nullopt with an
-// Error in `fail` when the parameter is unusable.
-std::optional<boost::filesystem::path> path_param(const std::string& param, bool output, AppActionRunResult& fail)
+// How many undo and how many redo items the project's active history lists, as the canvas's Undo and Redo lists
+// show them (Plater::undo_redo_string_getter()). Both are counted from the active snapshot, so they change exactly
+// when it moves, which is when Plater::undo() or redo() takes back or puts back an entry of the history.
+std::pair<int, int> project_history_items(Plater& plater)
 {
-    std::string err;
-    auto        pp = Mcp::parse_path_param(param, err);
+    const auto count = [&plater](bool undo) {
+        int         items = 0;
+        const char* text  = nullptr;
+        while (plater.undo_redo_string_getter(undo, items, &text))
+            ++items;
+        return items;
+    };
+    return {count(true), count(false)};
+}
+
+// The project's Undo, or Redo, as the Edit menu's. Plater::undo() steps back past every snapshot that does not modify
+// the project to the nearest one that does and loads it; redo() steps forward the same way. Each leaves the active
+// snapshot where it is when there is no such record, while a background job holds the model, and (undo) in the
+// assemble view for a record that is not a gizmo's. So the history's items unchanged mean no entry was taken back or
+// put back, and changed mean one was. Success is that: an entry of the history taken back or put back, as the Undo
+// list shows it. It is not a promise that the project differs afterwards, since the plater classes a snapshot by its
+// type, not by what it changed, and an action can leave one that changed nothing (renaming an object to the name it
+// has). When no entry moved, a person's pick shows nothing, as the menu does, and an agent's call (`agent`) is
+// refused.
+AppActionRunResult project_undo_redo(bool redo, bool agent)
+{
+    Plater* const             plater = wxGetApp().plater();
+    const std::pair<int, int> before = agent && plater != nullptr ? project_history_items(*plater) : std::pair<int, int>();
+    if (plater != nullptr)
+        redo ? plater->redo() : plater->undo();
+    if (agent && (plater == nullptr || project_history_items(*plater) == before))
+        throw ToolFailure(redo ? "Nothing was redone in the project's history (nothing to put back, or a background job is running)"
+                               : "Nothing was undone in the project's history (nothing to take back, or a background job is running)");
+    return {AppActionRunResult::Level::Succeeded, {}, true, json{{"history", "project"}}.dump()};
+}
+
+// The file `args` names ({"path", "overwrite"?}), checked for reading (`output` false) or for writing, where
+// a file that exists is replaced only with overwrite. nullopt with an Error in `fail` when the path is
+// missing or unusable.
+std::optional<boost::filesystem::path> path_argument(const json& args, bool output, AppActionRunResult& fail)
+{
+    std::string                            err = "path is required";
     std::optional<boost::filesystem::path> path;
-    if (pp)
-        path = output ? Mcp::resolve_output_path(pp->path, pp->overwrite, err) : Mcp::resolve_input_path(pp->path, err);
+    if (const std::string given = args.value("path", std::string()); !given.empty())
+        path = output ? Mcp::resolve_output_path(given, args.value("overwrite", false), err) : Mcp::resolve_input_path(given, err);
     if (!path)
         fail = {AppActionRunResult::Level::Error, from_u8(err)};
     return path;
 }
 
-AppActionRunResult written(const boost::filesystem::path& path)
+// The existing directory `args` names ({"path"}), for an export of several files. nullopt with an Error in
+// `fail` when the path is missing or no directory.
+std::optional<boost::filesystem::path> dir_argument(const json& args, AppActionRunResult& fail)
 {
-    boost::system::error_code ec;
-    if (boost::filesystem::exists(path, ec))
-        return {AppActionRunResult::Level::Success, from_u8(path.string())};
-    return {AppActionRunResult::Level::Error, _L("The file was not written.")};
+    std::string                            err = "path is required";
+    std::optional<boost::filesystem::path> dir;
+    if (const std::string given = args.value("path", std::string()); !given.empty())
+        dir = Mcp::resolve_output_dir(given, err);
+    if (!dir)
+        fail = {AppActionRunResult::Level::Error, from_u8(err)};
+    return dir;
+}
+
+// The plater of the running app, or nullptr: before the main window is up, and in a unit test, which has no
+// GUI_App.
+Plater* app_plater()
+{
+    auto* app = dynamic_cast<GUI_App*>(wxTheApp);
+    return app != nullptr ? app->plater() : nullptr;
+}
+
+const char* level_name(AppActionRunResult::Level level)
+{
+    switch (level) {
+    case AppActionRunResult::Level::Succeeded: return "success";
+    case AppActionRunResult::Level::Error: return "error";
+    case AppActionRunResult::Level::Busy: return "busy";
+    default: return "info";
+    }
 }
 
 // A screenshot or recording saved into the MCP output folder, which a person would not find by themselves: a
@@ -258,7 +241,7 @@ void notify_saved(const wxString& text, const boost::filesystem::path& path)
 // For automation: the file a command saved, which its notification shows the person.
 std::string path_reply(const boost::filesystem::path& path) { return nlohmann::json{{"path", Mcp::path_to_utf8(path)}}.dump(); }
 
-// Why a recording ended when Stop Recording ended it; an agent's stop_recording reports it.
+// Why a recording ended when Stop Recording ended it; an agent's recording_stop reports it.
 constexpr const char* kStoppedInApp = "stopped_in_app";
 
 void notify_error(const wxString& text)
@@ -268,71 +251,52 @@ void notify_error(const wxString& text)
                                                                NotificationManager::NotificationLevel::ErrorNotificationLevel, into_u8(text));
 }
 
-// Recordings are the MCP service's. With the server off, Start Recording starts the service without its endpoint,
-// as the Run Script dialog does. nullptr while OrcaSlicer closes.
-Mcp::McpService* recording_service()
-{
-    if (Mcp::McpService* s = wxGetApp().mcp_service(); s == nullptr || !s->started())
-        wxGetApp().start_mcp_service(false);
-    Mcp::McpService* s = wxGetApp().mcp_service();
-    return s != nullptr && s->started() && !s->stopping() ? s : nullptr;
-}
-
 // Encodes the recording at `path` to an MP4 beside it once its file is closed, and tells the person how that
-// went. False when it cannot start: OrcaSlicer is closing.
+// went. False when it cannot start: OrcaSlicer is closing, or the system cannot start a thread.
 bool encode_when_closed(const boost::filesystem::path& path, const Mcp::RecordingSettings& settings)
 {
-    Mcp::McpService* service = wxGetApp().mcp_service();
-    if (service == nullptr || wxGetApp().is_closing())
+    Mcp::AutomationRuntime* runtime = wxGetApp().automation_if_started();
+    if (runtime == nullptr || wxGetApp().is_closing())
         return false;
-    return service->encode_when_closed(Mcp::encode_arguments(settings, Mcp::path_to_utf8(path)), [](const Mcp::ToolResult& r) {
+    const auto done = [](const ToolResult& r) {
         if (r.is_error)
             // TRN %1% is why, in English.
             notify_error(format_wxstr(_L("The recording was saved, but could not be encoded: %1%"), r.message));
         else
             notify_saved(_L("Recording encoded"), Mcp::path_from_utf8(r.data.value("path", std::string())));
-    });
+    };
+    return runtime->recorder().encode_when_closed(*runtime, Mcp::encode_arguments(settings, Mcp::path_to_utf8(path)), done);
 }
 
-// The person's recording: the main window, with the overlays the settings ask for, for up to an hour,
-// into the folder the settings name. The dialog shows the remembered settings, with what `param` overrides,
-// and remembers what it starts with; a silent `param` starts with them at once and remembers
-// nothing. Encoding needs an ffmpeg: the dialog says so and records without encoding, and a silent start that
-// would encode is refused. Neither a script's end nor the server turning off ends the recording. Whatever does
-// end it says where it went: Stop Recording itself, or the recording's `ended` for an agent's stop_recording,
-// the limit or a write error; with encode, `ended` also encodes it.
-AppActionRunResult start_recording(const std::string& param)
+} // namespace
+
+// The dialog shows the remembered settings and remembers what it starts with. Encoding needs an ffmpeg: the
+// dialog says so, and the recording is then not encoded. Neither a run's end nor the server turning off ends
+// the recording. Whatever does end it says where it went: Stop Recording itself, or the recording's `ended` for
+// an agent's recording_stop, the limit or a write error; with encode, `ended` also encodes it.
+AppActionRunResult NativeCommands::start_person_recording()
 {
-    if (NativeCommands::recording_active())
+    if (recording_active())
         return {AppActionRunResult::Level::Info, _L("A recording is already running."), false};
     AppConfig&             config   = *wxGetApp().app_config;
     Mcp::RecordingSettings settings = Mcp::load_recording_settings(config);
-    bool                   silent   = false;
-    if (!param.empty())
-        if (const std::string err = Mcp::apply_recording_overrides(settings, nlohmann::json::parse(param, nullptr, false), silent);
-            !err.empty())
-            return {AppActionRunResult::Level::Error, from_u8(err), false};
-    std::string ffmpeg_err;
-    const bool  has_ffmpeg = Mcp::find_ffmpeg(ffmpeg_err).has_value();
-    if (silent && settings.encode && !has_ffmpeg)
-        // TRN %1% is why, in English.
-        return {AppActionRunResult::Level::Error,
-                format_wxstr(_L("The recording could not be encoded: %1%. Install ffmpeg, or start without encoding."), ffmpeg_err), false};
-    if (!silent) {
-        RecordingDialog dialog(wxGetApp().mainframe, settings);
-        if (dialog.ShowModal() != wxID_OK)
-            return {AppActionRunResult::Level::Info, _L("Recording cancelled."), false};
-        settings = dialog.settings();
-        Mcp::save_recording_settings(config, settings);
-        config.save();
-    }
+    std::string            ffmpeg_err;
+    const bool             has_ffmpeg = Mcp::find_ffmpeg(ffmpeg_err).has_value();
+    RecordingDialog        dialog(wxGetApp().mainframe, settings);
+    if (dialog.ShowModal() != wxID_OK)
+        return {AppActionRunResult::Level::Info, _L("Recording cancelled."), false};
+    settings = dialog.settings();
+    Mcp::save_recording_settings(config, settings);
+    config.save();
 
-    Mcp::McpService* service = recording_service();
-    if (service == nullptr)
+    // Recordings are the automation runtime's, which with the server off starts without its endpoint. None while
+    // OrcaSlicer closes.
+    Mcp::AutomationRuntime* runtime = wxGetApp().automation();
+    if (runtime == nullptr)
         return {};
     // The switch is remembered as the person left it; without an ffmpeg this recording is not encoded.
     settings.encode                = settings.encode && has_ffmpeg;
-    Mcp::McpRecorder&     recorder = service->recorder();
+    Mcp::McpRecorder&     recorder = runtime->recorder();
     Mcp::RecordingOptions options;
     options.quality     = settings.quality;
     options.captions    = settings.captions;
@@ -357,21 +321,31 @@ AppActionRunResult start_recording(const std::string& param)
         return {AppActionRunResult::Level::Error, format_wxstr(_L("The recording could not start: %1%"), e.what()), false};
     }
     nlohmann::json reply = Mcp::encode_arguments(settings, Mcp::path_to_utf8(options.path));
-    reply["quality"]     = settings.quality;
+    reply["jpeg_quality"] = settings.quality;
     reply["captions"]    = settings.captions;
     reply["pointer"]     = settings.pointer;
     reply["encode"]      = settings.encode;
     // TRN "Stop Recording" is the command that ends the recording.
-    return {AppActionRunResult::Level::Success, _L("Recording started. Stop Recording saves it."), true, reply.dump()};
+    return {AppActionRunResult::Level::Succeeded, _L("Recording started. Stop Recording saves it."), true, reply.dump()};
 }
 
-// Select a named camera view. Plater::select_view dispatches to the current panel.
-AppActionRunResult view_command(Plater* plater, const std::string& dir)
+AppActionRunResult NativeCommands::stop_recording_in_app()
 {
-    if (plater)
-        plater->select_view(dir);
-    return {AppActionRunResult::Level::Success};
+    Mcp::AutomationRuntime* runtime = wxGetApp().automation_if_started();
+    const nlohmann::json    state   = runtime != nullptr ? runtime->recorder().state() : nlohmann::json();
+    if (state.is_null() || state.value("ending", false))
+        return AppActionRunResult{AppActionRunResult::Level::Info, _L("No recording is running."), false};
+    // What the window shows now, even if the timer has not ticked since, before the notification shows.
+    runtime->recorder().capture_now();
+    // The recording may be an agent's, a replay's or a script's; the person stopped it all the same, so they are told
+    // where it went. Before it ends: a person's recording that is to be encoded says so instead, as it ends.
+    const boost::filesystem::path path = Mcp::path_from_utf8(state["path"].get<std::string>());
+    notify_saved(_L("Recording saved"), path);
+    runtime->recorder().end(kStoppedInApp);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded, {}, true, path_reply(path)};
 }
+
+namespace {
 
 // Calibration wizards. Routes through MainFrame::run_calibration, the same entry point as the
 // Calibration menu (which caches most of the wizard dialogs).
@@ -382,49 +356,19 @@ AppActionRunResult calib_command(CalibKind kind)
         return {AppActionRunResult::Level::Info, _L("Open the 3D view first.")};
     ensure_3d_view(wxGetApp().plater());
     mf->run_calibration(kind);
-    return {AppActionRunResult::Level::Success};
+    return {AppActionRunResult::Level::Succeeded};
 }
 
-// What import_configs does with a preset that exists already: the `on_conflict` of its param
-// {"path": ..., "on_conflict": "skip" | "overwrite"}, skip by default. `overwrite`, which other path
-// params use for an output file, is refused rather than ignored. nullopt with an Error in `fail`.
-std::optional<bool> import_overwrites(const std::string& param, AppActionRunResult& fail)
+// Imports the preset file at `path` (Ops::import_presets()) and words what came of it: the message lists
+// the presets imported, replaced and kept.
+AppActionRunResult import_preset_file(const boost::filesystem::path& path, bool overwrite)
 {
-    const auto first = param.find_first_not_of(" \t");
-    if (first == std::string::npos || param[first] != '{')
-        return false;
-    const nlohmann::json j        = nlohmann::json::parse(param, nullptr, false);
-    const nlohmann::json conflict = j.is_object() ? j.value("on_conflict", nlohmann::json("skip")) : nlohmann::json();
-    if (!j.is_object() || j.contains("overwrite") || (conflict != "skip" && conflict != "overwrite")) {
-        fail = {AppActionRunResult::Level::Error, "on_conflict is \"skip\" (default) or \"overwrite\": what happens to a preset that exists already"};
-        return std::nullopt;
-    }
-    return conflict == "overwrite";
-}
-
-// Imports preset files from `path` (UTF-8) as the Import Configs dialog does, answering for each preset
-// that exists already as the dialog's Yes or No would, so that every one of them is asked about and can
-// be named: the message lists the presets imported, replaced and kept.
-AppActionRunResult import_preset_file(MainFrame& mf, const std::string& path, bool overwrite)
-{
-    const PresetBundle& bundle = *wxGetApp().preset_bundle;
-    const auto          names  = [&bundle] {
-        std::set<std::pair<int, std::string>> out;
-        for (const PresetCollection* presets : std::initializer_list<const PresetCollection*>{&bundle.prints, &bundle.filaments, &bundle.printers})
-            for (const Preset& preset : presets->get_presets())
-                out.emplace(int(presets->type()), preset.name);
-        return out;
-    };
-    const auto               before = names();
-    std::vector<std::string> replaced, kept;
-    mf.import_configs({path}, [&](const std::string& name) {
-        (overwrite ? replaced : kept).push_back(name);
-        return overwrite ? 1 : 0; // never "to all", which would stop the questions
-    });
-    std::vector<std::string> added;
-    for (const auto& name : names())
-        if (before.count(name) == 0)
-            added.push_back(name.second);
+    Ops::ImportPresetsArgs presets;
+    presets.path      = path;
+    presets.overwrite = overwrite;
+    const Ops::Outcome<Ops::ImportedPresets> imported = Ops::import_presets(presets);
+    if (!imported)
+        return refused(imported.refusal());
 
     wxString   message;
     const auto add = [&message](const wxString& text, const std::vector<std::string>& list) {
@@ -432,1241 +376,1059 @@ AppActionRunResult import_preset_file(MainFrame& mf, const std::string& path, bo
             message += (message.empty() ? "" : " ") + format_wxstr(text, boost::algorithm::join(list, ", "));
     };
     // TRN %1% is a comma-separated list of preset names.
-    add(_L("Imported presets: %1%."), added);
+    add(_L("Imported presets: %1%."), imported.value().imported);
     // TRN %1% is a comma-separated list of preset names.
-    add(_L("Replaced presets: %1%."), replaced);
+    add(_L("Replaced presets: %1%."), imported.value().replaced);
     // TRN %1% is a comma-separated list of preset names.
-    add(_L("Kept the existing presets: %1%."), kept);
-    if (message.empty())
-        return {AppActionRunResult::Level::Error,
-                _L("No presets were imported.") + _L("\nHint: Make sure you have added the corresponding printer before importing the configs.")};
-    return {AppActionRunResult::Level::Success, message};
+    add(_L("Kept the existing presets: %1%."), imported.value().kept);
+    return {AppActionRunResult::Level::Succeeded, message};
 }
 
-constexpr const char* kCommandPrefix = "orca_command";
-
-// Thin AppAction wrapper for one catalog entry: identity and presentation come from the catalog,
-// run() routes back to it. The id is keyed by the stable catalog key (not the display title), so a
-// rename or a UI-language switch never re-keys the action.
+// Thin AppAction wrapper for one catalog entry's own action, or one of its items: identity and presentation come from
+// the catalog, run() runs the catalog's command, which outlives the AppAction. The id is keyed by the stable catalog
+// key (not the display title), so a rename or a UI-language switch never re-keys it.
 struct CommandAction : AppAction
 {
-    std::string command_key;
+    // A Speed Dial pick (ActionRegistry::run()): `args` is empty for a plain pick, or the value an action with an input
+    // collects. The action's own arguments join them (action_call_args()), and NativeCommands::run() checks the result
+    // against the command's schema.
+    AppActionRunResult run(const json& args) const override
+    {
+        return NativeCommands::run(m_command, action_call_args(m_action.is_null() ? nullptr : &m_action, args));
+    }
 
-    AppActionRunResult run(const std::string& param) const override { return NativeCommands::run(command_key, param); }
+    // The command's own action, in its action_group, else its group. `title` is the command's title in the UI's
+    // language. A Design command's takes the command's arguments, which its gizmo or dialog would otherwise ask for; any
+    // other's takes none, as an item of actions with no arguments does, and runs the command as a person's pick does.
+    CommandAction(const NativeCommand& c, std::string title)
+        : CommandAction(c, c.key, std::move(title), c.title, c.action_group.empty() ? c.group : c.action_group)
+    {
+        this->input                   = c.input;
+        this->icon                    = c.icon;
+        this->automation_description  = c.description;
+        this->input_schema            = c.input_schema;
+        this->completes_in_background = c.completion == CommandCompletion::Deferred;
+        if (c.group != kDesignGroup) {
+            this->input_schema = Mcp::object_schema({});
+            this->preset       = json::object();
+        }
+    }
 
-    explicit CommandAction(const NativeCommand& c)
-        : AppAction(AppActionId{AppAction::compose_id(kCommandPrefix, c.key, kOrcaSourceKey)}, I18N::translate_utf8(c.title), kOrcaSourceKey,
+    // `action`, an item of `c`'s actions, in its group, else the command's. `title` is the action's title in the UI's
+    // language.
+    CommandAction(const NativeCommand& c, const json& action, std::string title)
+        : CommandAction(c, action.at("key").get<std::string>(), std::move(title), action.at("title").get<std::string>(),
+                        action.value("group", c.group))
+    {
+        m_action                     = action;
+        this->icon                   = action.at("icon").get<std::string>();
+        this->automation_description = action.at("description").get<std::string>();
+        this->preset                 = action.at("args");
+        this->input                  = action.value("input", std::string());
+        this->input_schema           = Mcp::object_schema({});
+        // The value the Speed Dial's second phase collects, typed as the command's argument it goes to.
+        if (!this->input.empty()) {
+            const std::string to       = action.value("input_arg", this->input);
+            const json&       property = c.input_schema.at("properties").at(to);
+            this->input_schema         = {{"type", "object"},
+                                          {"properties", {{this->input, property}}},
+                                          {"required", json::array({this->input})},
+                                          {"additionalProperties", false}};
+        }
+    }
+
+private:
+    // Under id `key`, with the English `title_en`, in the Speed Dial section `group_en`.
+    CommandAction(const NativeCommand& c, const std::string& key, std::string title, std::string title_en, std::string group_en)
+        : AppAction(AppActionId{AppAction::compose_id(kCommandPrefix, key, kOrcaSourceKey)}, std::move(title), kOrcaSourceKey,
                     kOrcaSourceName)
-        , command_key(c.key)
+        , m_command(c)
     {
         this->kind     = AppActionKind::Command;
-        this->group    = I18N::translate_utf8(c.group);
-        this->title_en = c.title;
-        this->group_en = c.group;
-        this->input    = c.input;
-        this->icon     = c.icon;
-        this->automation_description  = c.description;
-        this->param_type              = NativeCommands::param_type_name(c.param.type);
-        this->param_help              = c.param.help;
-        this->completes_in_background = c.completion == CommandCompletion::Export;
+        this->group    = I18N::translate_utf8(group_en);
+        this->title_en = std::move(title_en);
+        this->group_en = std::move(group_en);
+        this->command  = c.key;
     }
+
+    const NativeCommand& m_command;
+    json                 m_action; // the item of m_command's actions; null for its own action
 };
 
-// What automation needs to call each command: a description for agents (English, never shown in the
-// palette), the meaning of `param`, and whether the effect finishes after run() returns. Commands
-// without an entry run immediately and ignore `param`.
-void describe_commands(std::vector<NativeCommand>& commands)
+// The Preferences dialog's tabs, by the names window_open's tab gives them.
+constexpr std::pair<const char*, PreferencesTab> kPreferencesTabs[] = {{"general", PreferencesTab::General},
+                                                                     {"files", PreferencesTab::Files},
+                                                                     {"behaviour", PreferencesTab::Behaviour},
+                                                                     {"control", PreferencesTab::Control},
+                                                                     {"graphics", PreferencesTab::Graphics},
+                                                                     {"online", PreferencesTab::Online},
+                                                                     {"developer", PreferencesTab::Developer}};
+
+} // namespace
+
+// ---- The menu items that are actions of a command (NativeCommandMenuItems.hpp) ----
+
+json MenuItems::input_file(const char* what) { return Mcp::prop("string", std::string("Absolute path of ") + what + "."); }
+
+AppActionRunResult MenuItems::load_project()
 {
-    struct Detail
-    {
-        const char*       key;
-        const char*       description;
-        CommandParamType  param = CommandParamType::None;
-        const char*       param_help = "";
-        CommandCompletion completion = CommandCompletion::None;
-    };
-    static const Detail details[] = {
-        {"slice_and_preview", "Slice the current plate and show the Preview tab. Returns at once; use the slice tool to wait for the result."},
-        {"slice_all", "Slice every plate and show the Preview tab. Returns at once; use the slice tool to wait for results."},
-        {"go_to_layer", "Show the Preview tab at a layer chosen as a percentage of the layer range.", CommandParamType::Percent, "0-100"},
-        {"go_to_tab", "Switch to a main window tab.", CommandParamType::Tab, "tab id: home, prepare, preview, monitor, project, calibration, or a plugin page id"},
-        {"load_project", "Open a project. With a path, opens that file without a dialog (asks first if the current project has unsaved changes).", CommandParamType::Path, "absolute path of a .3mf project"},
-        {"save_project", "Save the project to its current file (asks for a name if it has none)."},
-        {"save_project_as", "Save the project as a .3mf file. With a path, saves there without a dialog.", CommandParamType::Path, "absolute output path, or {\"path\": ..., \"overwrite\": true}"},
-        {"new_project", "Start a new, empty project (asks first if the current one has unsaved changes)."},
-        {"undo", "Undo the last change to the project."},
-        {"redo", "Redo the last undone change."},
-        {"open_script_runner", "Open the Run Script dialog, where a person opens or pastes an orca_script, reads its steps and runs "
-                               "them. Agents run scripts with the run_script tool instead."},
-        {"take_screenshot", "Save a PNG of the main window in the folder Start Recording saves in (the person's Downloads unless "
-                            "they chose another) and show the person a notification naming it; the reply has its path. Agents use "
-                            "the screenshot tool, which returns the image."},
-        {"start_recording", "Start the person's recording of the main window, for up to an hour, with the settings the Start "
-                            "Recording dialog remembers: JPEG quality, whether tool calls are captioned and the pointer highlighted, "
-                            "whether and how it is encoded to MP4 once it ends, and the "
-                            "folder both go in (the person's Downloads unless they chose another). Without silent, the dialog opens "
-                            "with them (the param's values filled in): set its controls with ui_input (each is named after its "
-                            "param key) and answer it with dialog_respond \"Start recording\"; it remembers what it starts with. "
-                            "With silent, the recording starts at once and nothing is remembered; one that would encode is refused "
-                            "when no ffmpeg is found. The reply has the path and the settings used. Neither a script's end nor the "
-                            "server turning off ends it. With encode, the encode starts once the recording's file is closed, as an "
-                            "encode_recording job in get_state.jobs: wait {for: \"job\"} with its id returns the MP4's path, or "
-                            "an error. Agents record with start_recording instead.",
-         CommandParamType::Text,
-         "JSON object, all optional: quality (30-95), captions (bool), pointer (bool), encode (bool), encode_preset (small, "
-         "balanced, quality, compatible; applied before the fields), codec (h265, h264), crf (0-51), speed (ultrafast ... "
-         "veryslow), profile (h264: high, main, baseline; h265: main, main10), folder (absolute path of an existing "
-         "directory), silent (bool)"},
-        {"stop_recording", "Stop the running recording, whoever started it, without waiting for its file, and show the person a "
-                           "notification naming it; the reply has its path. A later stop_recording reports it as ended "
-                           "stopped_in_app. A recording Start Recording made with encode is then encoded: find its "
-                           "encode_recording job in get_state.jobs. Agents stop their own recordings with stop_recording, which "
-                           "waits and reports."},
-        {"open_preferences", "Open the Preferences dialog on a tab, scrolled to one preference when given (shown on its own tab). Its "
-                             "controls are named after their preference keys: ui_input {\"target\": {\"name\": key, \"within\": "
-                             "\"Preferences\"}} changes one through the dialog; get_settings scope preferences reads them.",
-         CommandParamType::Text, "general, files, behaviour, control, graphics, online or developer, optionally :<key>, e.g. behaviour:auto_arrange"},
-        {"mode_simple", "Switch the settings view to Simple mode."},
-        {"mode_advanced", "Switch the settings view to Advanced mode."},
-        {"mode_expert", "Switch the settings view to Expert mode."},
-        {"toggle_developer_mode", "Turn Developer mode on or off."},
-        {"export_gcode", "Export the current plate's G-code. With a path, exports there without a dialog once the plate is sliced; the export runs in the background.", CommandParamType::Path, "absolute .gcode path, or {\"path\": ..., \"overwrite\": true}", CommandCompletion::Export},
-        {"export_stl", "Export all objects as one STL. With a path, writes there without a dialog.", CommandParamType::Path, "absolute .stl path, or {\"path\": ..., \"overwrite\": true}"},
-        {"export_3mf", "Export the model as a .3mf without slicing data. With a path, writes there without a dialog.", CommandParamType::Path, "absolute .3mf path, or {\"path\": ..., \"overwrite\": true}"},
-        {"export_sliced_file", "Export the current plate's sliced file (.gcode.3mf). With a path, writes there without a dialog.", CommandParamType::Path, "absolute .3mf path, or {\"path\": ..., \"overwrite\": true}"},
-        {"export_all_sliced_file", "Export every plate's sliced file into one .gcode.3mf. With a path, writes there without a dialog.", CommandParamType::Path, "absolute .3mf path, or {\"path\": ..., \"overwrite\": true}"},
-        {"send_gcode", "Open the Send G-code to printer host dialog for the current plate, as the Print button does for a printer with a print host (OctoPrint, Moonraker, PrusaLink, Duet...). Set the file name with ui_input and press Upload or Upload and Print with dialog_respond; the plate is sliced if needed, then uploaded in the background: get_state.uploads shows the row's state, and a failed upload also opens an error dialog. A replay uploads again. Fails for a printer without a print host, or one that prints through the Bambu network or printer agents."},
-        {"export_stl_multi", "Export each object as its own STL. With a directory, writes there without a dialog.", CommandParamType::Path, "absolute path of an existing directory"},
-        {"export_drc_single", "Export all objects as one Draco (.drc) file."},
-        {"export_drc_multi", "Export each object as its own Draco (.drc) file."},
-        {"export_toolpaths_obj", "Export the sliced toolpaths as an OBJ."},
-        {"export_config", "Export presets as a bundle or ZIP archives. Opens a dialog: click the label of the kind to export, check "
-                          "the presets (their checkboxes are named after them), press OK, then answer the result message. With a "
-                          "directory, OK writes there instead of asking for a folder.",
-         CommandParamType::Path, "absolute path of an existing directory"},
-        {"import_file", "Import models (3MF/STL/STEP/SVG/OBJ/AMF). With a path, imports that file without a dialog.", CommandParamType::Path, "absolute path of a model file"},
-        {"import_zip_archive", "Import models from a ZIP archive (opens a file dialog)."},
-        {"import_configs", "Import presets. With a path, imports a preset .json, a .zip of them or an .orca_printer, "
-                           ".orca_filament or .orca_bundle without a dialog, and the message names the presets imported, "
-                           "replaced and kept; a .gcode loads the settings it was sliced with.",
-         CommandParamType::Path, "absolute path, or {\"path\": ..., \"on_conflict\": \"overwrite\"} to replace presets that exist "
-                                 "already (default \"skip\")"},
-        {"view_default", "Reset the 3D camera to the default view and fit the plate."},
-        {"view_fit_bed", "Fit the build plate in the 3D view."},
-        {"view_toggle_perspective", "Switch the 3D camera between perspective and orthographic."},
-        {"reset_window_layout", "Restore the default window layout."},
-        {"obj_delete", "Delete the selected objects or parts."},
-        {"obj_delete_all", "Delete all objects."},
-        {"select_all", "Select all objects in the 3D view."},
-        {"deselect_all", "Clear the selection."},
-        {"obj_mirror_x", "Mirror the selection along X."},
-        {"obj_mirror_y", "Mirror the selection along Y."},
-        {"obj_mirror_z", "Mirror the selection along Z."},
-        {"obj_split_objects", "Split the selected object into separate objects."},
-        {"obj_split_parts", "Split the selected object into parts."},
-        {"obj_center", "Center the selection on its plate."},
-        {"obj_drop", "Drop the selection onto the bed."},
-        {"obj_fit_volume", "Scale the selection to fit the print volume."},
-        {"obj_instances_up", "Add an instance of the selected object."},
-        {"obj_instances_down", "Remove an instance of the selected object."},
-        {"obj_arrange", "Arrange all objects on the unlocked plates with the saved Arrange options, as the toolbar does; the "
-                        "call returns when the arrangement is done. The arrange tool also takes options, one plate or fill bed."},
-        {"obj_orient", "Auto-orient the selection, or every object when nothing is selected; the call returns when it is done."},
-        // Object structure: the object list's Change Type, Rename, instance and Assemble items, and the plate
-        // menu's Order By. A param stands in for the item's dialog.
-        {"obj_type_part", "Make the selected parts (select {volumes} first) solid parts, as Change Type does. Parts are listed by type, so part indices change."},
-        {"obj_type_negative", "Make the selected parts negative parts, as Change Type does; not the object's last solid part. Parts are listed by type, so part indices change."},
-        {"obj_type_modifier", "Make the selected parts modifiers, as Change Type does; not the object's last solid part. Parts are listed by type, so part indices change."},
-        {"obj_type_support_blocker", "Make the selected parts support blockers, as Change Type does; not the object's last solid part, nor a text or SVG part. Parts are listed by type, so part indices change."},
-        {"obj_type_support_enforcer", "Make the selected parts support enforcers, as Change Type does; not the object's last solid part, nor a text or SVG part. Parts are listed by type, so part indices change."},
-        {"obj_type_precise_seam", "Make the selected parts Center precise seams (seams keep their subtype), as Change Type does; not the object's last solid part, nor a text or SVG part. Parts are listed by type, so part indices change."},
-        {"obj_rename", "Rename the selected object or part (select one). With a name, skips the Rename dialog; a name with characters a file name cannot hold is refused.", CommandParamType::Text, "the new name"},
-        {"obj_set_instances", "Give the selected object this many instances, in one undo step. With a number, skips the dialog. New instances overlap; arrange afterwards. The reply has object and instances.", CommandParamType::Index, "total number of instances, 1-1000"},
-        {"obj_assemble", "Assemble two or more selected objects into one object of parts named Assembly. They are removed and it is added last, so object indices change; the reply has its index (object) and name."},
-        {"obj_instances_to_objects", "Make each instance of the selected object a separate object (select {objects: [n]}); with some of its instances selected, only those. New objects are added last; the reply lists the objects the instances are in now (objects)."},
-        {"obj_order_by_name", "Order the current plate's objects by name, which sets the object list and print order, as the plate menu's Order By does. Choosing the order they already have reverses it. Object indices change; the reply lists the new order (order: [{object, name, plate}]) and descending.", CommandParamType::Text, "all, to order every plate"},
-        {"obj_order_by_filament", "Order the current plate's objects by filament, which sets the object list and print order, as the plate menu's Order By does. Choosing the order they already have reverses it. Object indices change; the reply lists the new order (order: [{object, name, plate}]) and descending.", CommandParamType::Text, "all, to order every plate"},
-        {"obj_order_by_height", "Order the current plate's objects by height, which sets the object list and print order, as the plate menu's Order By does. Choosing the order they already have reverses it. Object indices change; the reply lists the new order (order: [{object, name, plate}]) and descending.", CommandParamType::Text, "all, to order every plate"},
-        {"obj_order_by_size", "Order the current plate's objects by size (bounding box volume), which sets the object list and print order, as the plate menu's Order By does. Choosing the order they already have reverses it. Object indices change; the reply lists the new order (order: [{object, name, plate}]) and descending.", CommandParamType::Text, "all, to order every plate"},
-        {"add_primitive_svg", "Add an SVG as a new object, or as a part of the selected object. With a path, uses that file without a dialog; the part is created in the background (wait for idle), and the SVG gizmo opens on it.", CommandParamType::Path, "absolute path of an .svg file"},
-        // Shapes: a size skips the Primitive size dialog.
-        {"add_primitive_cube", "Add a cube object to the current plate; fails while an object is selected. With a size, skips the size dialog.", CommandParamType::Text, "X Y Z in mm, separated by spaces"},
-        {"add_primitive_cylinder", "Add a cylinder object to the current plate; fails while an object is selected. With a size, skips the size dialog. The shape may then be turned toward the part-cooling fan, so the size is along its own axes before that turn.", CommandParamType::Text, "diameter and height in mm, separated by a space"},
-        {"add_primitive_sphere", "Add a sphere object to the current plate; fails while an object is selected. With a size, skips the size dialog.", CommandParamType::Text, "diameter in mm"},
-        {"add_primitive_cone", "Add a cone object to the current plate; fails while an object is selected. With a size, skips the size dialog. The shape may then be turned toward the part-cooling fan, so the size is along its own axes before that turn.", CommandParamType::Text, "base diameter and height in mm, separated by a space"},
-        {"add_primitive_disc", "Add a disc object to the current plate; fails while an object is selected. With a size, skips the size dialog. The shape may then be turned toward the part-cooling fan, so the size is along its own axes before that turn.", CommandParamType::Text, "diameter and height in mm, separated by a space"},
-        {"add_primitive_torus", "Add a torus object to the current plate; fails while an object is selected. With a size, skips the size dialog. The shape may then be turned toward the part-cooling fan, so the size is along its own axes before that turn.", CommandParamType::Text, "inner diameter and tube diameter in mm, separated by a space"},
-        {"plate_add", "Add a plate."},
-        {"plate_duplicate", "Duplicate the current plate."},
-        {"plate_delete", "Delete the current plate."},
-        {"plate_rename", "Rename the current plate (opens a dialog)."},
-        {"plate_toggle_lock", "Lock or unlock the current plate."},
-        {"plate_goto", "Make a plate the current one.", CommandParamType::Index, "0-based plate index"},
-        {"sync_ams", "Synchronize the filament list from the connected printer's AMS."},
-        {"preset_bundle", "Open the preset bundle manager."},
-        {"sync_presets", "Synchronize user presets with the cloud account."},
-        {"help_keyboard_shortcuts", "Show the keyboard shortcuts dialog."},
-        {"help_setup_wizard", "Open the setup wizard."},
-        {"help_open_config_folder", "Open the configuration folder in the file manager."},
-        {"help_migrate_filament_presets", "Migrate legacy user filament presets."},
-        {"help_troubleshoot", "Open the troubleshooting center."},
-        {"help_network_test", "Open the network test dialog."},
-        {"help_benchmark_3d_scene", "Benchmark rendering of the current 3D scene."},
-        {"help_tip_of_the_day", "Show a tip of the day."},
-        {"help_check_updates", "Check for a newer OrcaSlicer."},
-        {"help_about", "Show the About dialog."},
-        {"open_wiki", "Open the OrcaSlicer wiki in the browser."},
-        {"open_youtube", "Open the OrcaSlicer YouTube channel in the browser."},
-        {"open_plugins", "Open the plugins dialog."},
-        {"refresh_plugins", "Reload plugins."},
-        {"install_plugin", "Open the plugin hub to install a plugin."},
-        {"install_local_plugin", "Install a plugin from a .py or .whl file, as the Plugins dialog's Install local plugin does. With a "
-                                 "path, installs that file without a dialog. Replacing a plugin installed already asks first "
-                                 "(answer with dialog_respond); the message names the plugin installed, or why it was not.",
-         CommandParamType::Path, "absolute path of a .py or .whl plugin package"},
-        // Filament slots
-        {"filament_add", "Add a filament slot, as the + button above the filament list does; the message names the new slot. It "
-                         "takes the next colour and the last slot's preset (change them with select_preset filament_slot and "
-                         "set_settings scope project filament_colour). It goes after the physical slots: mixed filaments move "
-                         "up by one, and objects on them follow."},
-        {"filament_delete", "Delete a filament slot, as its Delete menu item does; objects on it move to another slot. A mixed "
-                            "filament (project scope filament_is_mixed) is refused.", CommandParamType::Index,
-         "1-based filament slot; without it, the last physical slot, as the - button"},
-    };
-    for (NativeCommand& c : commands) {
-        auto it = std::find_if(std::begin(details), std::end(details), [&](const Detail& d) { return c.key == d.key; });
-        if (it != std::end(details)) {
-            c.description = it->description;
-            c.param       = {it->param, it->param_help};
-            c.completion  = it->completion;
-        } else if (c.key.rfind("calib_", 0) == 0) {
-            c.description = "Open the " + c.title + " dialog; the calibrate tool runs the same test with typed parameters and no dialog.";
-        } else if (c.key.rfind("view_", 0) == 0) {
-            c.description = "Point the 3D camera: " + c.title + ".";
-        } else if (c.key.rfind("add_primitive_", 0) == 0 || c.key.rfind("add_handy_", 0) == 0) {
-            c.description = "Add a " + c.title + " object to the current plate.";
-        }
-    }
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    plater->load_project();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
 }
 
-std::vector<NativeCommand> build_command_catalog()
+AppActionRunResult MenuItems::save_project_as()
 {
-    std::vector<NativeCommand> out;
-    // `title` and `group` are the untranslated English msgids, L("...")-marked at each call so xgettext
-    // extracts them.
-    auto add = [&](std::string key, std::string title, std::string group, std::function<AppActionRunResult(const std::string&)> runner,
-                   std::string input = {}, std::string icon = {}) {
-        out.push_back({std::move(key), std::move(title), std::move(group), std::move(input), std::move(icon), std::move(runner)});
-    };
-    // Presentation-first overload: keeps the tile icon next to the title/group it belongs to.
-    auto add_with_icon = [&](std::string key, std::string title, std::string group, std::string icon,
-                             std::function<AppActionRunResult(const std::string&)> runner, std::string input = {}) {
-        add(std::move(key), std::move(title), std::move(group), std::move(runner), std::move(input), std::move(icon));
-    };
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    return NativeCommands::project_save_result(plater->save_project(true));
+}
 
-    // ---- Slice & Export ----
-    // Slices through the toolbar's path, so it counts as a user slice request (Plater::request_slice).
-    add_with_icon("slice_and_preview", L("Slice and Preview"), L("Slice & Export"), "media_play", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater) {
-            plater->request_slice(false);
-            plater->select_view_3D("Preview", false);
-            if (MainFrame* mf = wxGetApp().mainframe; mf)
-                mf->select_tab(TAB_ID_PREVIEW);
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("slice_all", L("Slice All Plates"), L("Slice & Export"), "media_play", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater) {
-            plater->request_slice(true);
-            if (MainFrame* mf = wxGetApp().mainframe; mf)
-                mf->select_tab(TAB_ID_PREVIEW);
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
+AppActionRunResult MenuItems::export_gcode()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    plater->export_gcode(false);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
 
-    add_with_icon(
-        "go_to_layer", L("Go to layer (percent)"), L("Commands"), "height_range_layer",
-        [](const std::string& param) {
-            Plater* plater = wxGetApp().plater();
-            if (plater) {
-                plater->select_view_3D("Preview", false);
-                if (MainFrame* mf = wxGetApp().mainframe; mf)
-                    mf->select_tab(TAB_ID_PREVIEW);
-                go_to_layer(plater, param);
-            }
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        },
-        "percent");
+AppActionRunResult MenuItems::export_stl()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    plater->export_stl();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
 
-    // "go_to_tab" is two-phase: the palette collects the tab after activating it, then hands the tab
-    // id back as `param` (same contract as go_to_layer's percent).
-    add(
-        "go_to_tab", L("Go to tab..."), L("Commands"),
-        [](const std::string& param) {
-            if (MainFrame* mf = wxGetApp().mainframe; mf && !param.empty())
-                mf->select_tab(from_u8(param));
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        },
-        "tab");
+AppActionRunResult MenuItems::export_3mf()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    plater->export_core_3mf();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
 
-    add_with_icon("load_project", L("Load Project"), L("Commands"), "menu_open", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->load_project();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, false, fail);
-        if (!path)
-            return fail;
-        plater->load_project(from_path(*path));
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("save_project", L("Save Project"), L("Commands"), "menu_save", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->save_project(false);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("save_project_as", L("Save Project As"), L("Commands"), "menu_save", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->save_project(true);
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, true, fail);
-        if (!path)
-            return fail;
-        if (plater->save_project(true, from_path(*path)) != wxID_YES && !boost::filesystem::exists(*path))
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("The project was not saved.")};
-        return written(*path);
-    });
-    add_with_icon("new_project", L("New Project"), L("Commands"), "menu_open", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->new_project();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("undo", L("Undo"), L("Commands"), "menu_undo", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->undo();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("redo", L("Redo"), L("Commands"), "menu_redo", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->redo();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("open_script_runner", L("Run Script"), L("Commands"), "media_play", [](const std::string&) {
-        if (MainFrame* mf = wxGetApp().mainframe)
-            mf->show_script_runner();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("open_preferences", L("Preferences"), L("Commands"), "cog", [](const std::string& param) {
-        if (param.empty()) {
-            wxGetApp().open_preferences();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        // "tab[:key]": the tab to show, and the preference whose control is scrolled into view and focused.
-        static const std::pair<const char*, PreferencesTab> tabs[] = {{"general", PreferencesTab::General},
-                                                                      {"files", PreferencesTab::Files},
-                                                                      {"behaviour", PreferencesTab::Behaviour},
-                                                                      {"control", PreferencesTab::Control},
-                                                                      {"graphics", PreferencesTab::Graphics},
-                                                                      {"online", PreferencesTab::Online},
-                                                                      {"developer", PreferencesTab::Developer}};
-        const std::size_t colon = param.find(':');
-        const std::string tab   = param.substr(0, colon);
-        const auto        it    = std::find_if(std::begin(tabs), std::end(tabs), [&](const auto& t) { return tab == t.first; });
-        if (it == std::end(tabs))
-            return AppActionRunResult{AppActionRunResult::Level::Error,
-                                      from_u8("Unknown tab \"" + tab + "\": general, files, behaviour, control, graphics, online or developer")};
-        wxGetApp().open_preferences(it->second, colon == std::string::npos ? std::string() : param.substr(colon + 1));
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
+AppActionRunResult MenuItems::export_sliced_file(bool all_plates)
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    plater->export_gcode_3mf(all_plates);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
 
-    // ---- Screenshots and recordings ---- (the MCP screenshot and recording tools' defaults, for the person)
-    add_with_icon("take_screenshot", L("Take Screenshot"), L("Commands"), "screenshot", [](const std::string&) {
-        MainFrame* mf = wxGetApp().mainframe;
-        if (mf == nullptr)
-            return AppActionRunResult{};
-        std::string                       err;
-        const std::optional<Mcp::Capture> cap = Mcp::capture_window(*mf, err);
-        if (!cap)
-            // TRN %1% is why, in English.
-            return AppActionRunResult{AppActionRunResult::Level::Error, format_wxstr(_L("The screenshot could not be taken: %1%"), err), false};
-        const boost::filesystem::path path =
-            Mcp::timestamped_path(capture_folder(Mcp::load_recording_settings(*wxGetApp().app_config)), "screenshot", ".png");
-        if (!cap->image.SaveFile(from_path(path), wxBITMAP_TYPE_PNG))
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("The screenshot could not be saved."), false};
-        notify_saved(_L("Screenshot saved"), path);
-        return AppActionRunResult{AppActionRunResult::Level::Success, {}, true, path_reply(path)};
-    });
-    add_with_icon("start_recording", L("Start Recording"), L("Commands"), "recording_start", start_recording);
-    add_with_icon("stop_recording", L("Stop Recording"), L("Commands"), "recording_stop", [](const std::string&) {
-        Mcp::McpService*     service = wxGetApp().mcp_service();
-        const nlohmann::json state   = service != nullptr && service->started() ? service->recorder().state() : nlohmann::json();
-        if (state.is_null() || state.value("ending", false))
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("No recording is running."), false};
-        // What the window shows now, even if the timer has not ticked since, before the notification shows.
-        service->recorder().capture_now();
-        // The recording may be an agent's or a script's; the person stopped it all the same, so they are told
-        // where it went. Before it ends: a person's recording that is to be encoded says so instead, as it ends.
-        const boost::filesystem::path path = Mcp::path_from_utf8(state["path"].get<std::string>());
-        notify_saved(_L("Recording saved"), path);
-        service->recorder().end(kStoppedInApp);
-        return AppActionRunResult{AppActionRunResult::Level::Success, {}, true, path_reply(path)};
-    });
+AppActionRunResult MenuItems::calib(CalibKind kind) { return calib_command(kind); }
 
-    // ---- Mode ----
-    add_with_icon("mode_simple", L("Mode: Simple"), L("Mode"), "advanced", [](const std::string&) {
-        wxGetApp().set_mode(comSimple);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("mode_advanced", L("Mode: Advanced"), L("Mode"), "advanced", [](const std::string&) {
-        wxGetApp().set_mode(comAdvanced);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("mode_expert", L("Mode: Expert"), L("Mode"), "advanced", [](const std::string&) {
-        wxGetApp().set_mode(comExpert);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    // Mirrors Preferences > Developer > Developer mode: flip the flag, persist, refresh the UI.
-    add_with_icon("toggle_developer_mode", L("Toggle Developer Mode"), L("Mode"), "advanced", [](const std::string&) {
-        GUI_App& app = wxGetApp();
-        const bool on = !app.app_config->get_bool("developer_mode");
-        app.app_config->set_bool("developer_mode", on);
-        app.app_config->save();
-        app.update_mode();
-        return AppActionRunResult{AppActionRunResult::Level::Success, on ? _L("Developer mode enabled.") : _L("Developer mode disabled.")};
-    });
+// ---- Object ----
+AppActionRunResult MenuItems::obj_arrange() { return arrange_all(wxGetApp().plater()); }
 
-    // ---- Export pipeline ----
-    add_with_icon("export_gcode", L("Export G-code"), L("Slice & Export"), "custom-gcode_gcode", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->export_gcode(false);
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, true, fail);
-        if (!path)
-            return fail;
-        if (plater->is_slicing_any())
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("Slicing is in progress. Wait for it to finish and export again.")};
-        if (!plater->export_gcode_to(*path))
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("The export could not start. Slice the plate first and check for slicing errors.")};
-        return AppActionRunResult{AppActionRunResult::Level::Info, from_u8(path->string())};
-    });
-    add_with_icon("export_stl", L("Export STL"), L("Slice & Export"), "save", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->export_stl();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, true, fail);
-        if (!path)
-            return fail;
-        plater->export_stl(false, false, false, FT_STL, from_path(*path));
-        return written(*path);
-    });
-    add_with_icon("export_3mf", L("Export 3MF"), L("Slice & Export"), "menu_save", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->export_core_3mf();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, true, fail);
-        if (!path)
-            return fail;
-        plater->export_core_3mf(from_path(*path));
-        return written(*path);
-    });
-    auto export_sliced = [](bool all) {
-        return [all](const std::string& param) {
-            Plater* plater = wxGetApp().plater();
-            if (plater == nullptr)
-                return AppActionRunResult{};
-            if (param.empty()) {
-                plater->export_gcode_3mf(all);
-                return AppActionRunResult{AppActionRunResult::Level::Success};
-            }
-            AppActionRunResult fail;
-            const auto         path = path_param(param, true, fail);
-            if (!path)
-                return fail;
-            if (!plater->export_gcode_3mf(all, *path))
-                return AppActionRunResult{AppActionRunResult::Level::Error, _L("The sliced file was not written. Slice first and check for slicing errors.")};
-            return written(*path);
-        };
-    };
-    add_with_icon("export_sliced_file", L("Export Sliced File"), L("Slice & Export"), "save", export_sliced(false));
-    add_with_icon("export_all_sliced_file", L("Export All Sliced Files"), L("Slice & Export"), "save", export_sliced(true));
+// ---- Add Primitive ---- (the Add > Add Primitive submenu's Text and SVG)
+namespace {
 
-    // ---- Send to print host ----
-    // The Print button's send for a printer with a print host: the Send G-code dialog, then the upload queue. Where
-    // the button would not send to a print host, the command says why instead of doing nothing.
-    add_with_icon("send_gcode", L("Send G-code to printer host"), L("Slice & Export"), "printer", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        PresetBundle& bundle = *wxGetApp().preset_bundle;
-        if (bundle.use_bbl_network() || wxGetApp().app_config->get_bool("use_printer_agents"))
-            // TRN "Print plate" is the print button's action, which sends to such a printer through its own dialog.
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("This printer prints with Print plate, not through a print host.")};
-        // The Print button sends only to a printer with a print host address, as MainFrame::can_send_gcode() checks.
-        const auto* host = bundle.printers.get_edited_preset().config.option<ConfigOptionString>("print_host");
-        if (host == nullptr || host->value.empty())
-            return AppActionRunResult{AppActionRunResult::Level::Error,
-                                      _L("This printer has no print host. Set one in the printer's connection settings.")};
-        plater->send_gcode_legacy();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Calibration ----
-    // The tab-strip calib_sf glyph is drawn white for the dark tab bar and vanishes on the palette's
-    // light tile, so each wizard borrows the matching settings-group icon instead (gray + accent green).
-    add_with_icon("calib_temperature", L("Temperature Calibration"), L("Calibration"), "param_temperature",
-        [](const std::string&) { return calib_command(CalibKind::Temperature); });
-    add_with_icon("calib_max_volumetric", L("Max Volumetric Speed Calibration"), L("Calibration"), "param_volumetric_speed",
-        [](const std::string&) { return calib_command(CalibKind::MaxVolumetric); });
-    add_with_icon("calib_pressure_advance", L("Pressure Advance Calibration"), L("Calibration"), "param_flow_ratio_and_pressure_advance",
-        [](const std::string&) { return calib_command(CalibKind::PressureAdvance); });
-    add_with_icon("calib_flow_ratio", L("Flow Ratio Calibration"), L("Calibration"), "param_flow_ratio_and_pressure_advance",
-        [](const std::string&) { return calib_command(CalibKind::FlowRatio); });
-    add_with_icon("calib_retraction", L("Retraction Calibration"), L("Calibration"), "param_retraction",
-        [](const std::string&) { return calib_command(CalibKind::Retraction); });
-    add_with_icon("calib_cornering", L("Cornering Calibration"), L("Calibration"), "param_precision",
-        [](const std::string&) { return calib_command(CalibKind::Cornering); });
-    add_with_icon("calib_input_shaping_freq", L("Input Shaping Frequency Calibration"), L("Calibration"), "param_resonance_avoidance",
-        [](const std::string&) { return calib_command(CalibKind::InputShapingFreq); });
-    add_with_icon("calib_input_shaping_damp", L("Input Shaping Damping Calibration"), L("Calibration"), "param_resonance_avoidance",
-        [](const std::string&) { return calib_command(CalibKind::InputShapingDamp); });
-    add_with_icon("calib_vfa", L("VFA Calibration"), L("Calibration"), "param_speed", [](const std::string&) { return calib_command(CalibKind::VFA); });
-
-    // ---- View ----
-    // Titles are L("...")-marked here (not via a variable) so xgettext can extract them.
-    for (auto [key, dir, title] :
-         std::initializer_list<std::tuple<const char*, const char*, std::string>>{{"view_top", "top", L("View: Top")},
-                                                                                  {"view_bottom", "bottom", L("View: Bottom")},
-                                                                                  {"view_front", "front", L("View: Front")},
-                                                                                  {"view_rear", "rear", L("View: Rear")},
-                                                                                  {"view_left", "left", L("View: Left")},
-                                                                                  {"view_right", "right", L("View: Right")},
-                                                                                  {"view_iso", "iso", L("View: Isometric")}}) {
-        std::string k = key, d = dir;
-        add(k, title, L("View"),
-            [d](const std::string&) { return view_command(wxGetApp().plater(), d); });
+// The part type object_add_text and object_add_svg pass where the action passes ModelVolumeType::INVALID, which adds a
+// part to the selected object, or a new object when nothing is selected. A call that names an object selects it first,
+// as a click would, and adds a part of `type` to it (a part when left out); `type` alone adds to the selected object and
+// is refused with nothing selected or with parts of several objects selected, where the action would make a new object,
+// which has no part type. The new part lands on one of the selected solid parts (find_closest() in EmbossJob.cpp), so
+// both select the object whole first: a selected negative part or modifier alone would leave none, and a new object.
+Ops::Outcome<ModelVolumeType> part_type(Plater& plater, const json& args)
+{
+    const bool named = Mcp::names_targets(args);
+    if (!named && !args.contains("type"))
+        return ModelVolumeType::INVALID;
+    const std::string type = args.value("type", std::string("part"));
+    Ops::Targets      object;
+    if (named) {
+        const Ops::Outcome<Ops::Targets> resolved = Mcp::resolve_targets(plater.model(), nullptr, args, Mcp::kObjects, true);
+        if (!resolved)
+            return resolved.refusal();
+        object = resolved.value();
+    } else {
+        const Selection& selection = Ops::shown_prepare_canvas().get_selection();
+        if (selection.is_empty())
+            return Ops::nothing_selected();
+        if (selection.get_object_idx() < 0)
+            return Ops::one_object_only();
+        object.objects = {selection.get_object_idx()};
     }
-    add("view_default", L("View: Default"), L("View"), [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater) {
-            plater->select_view("plate");
-            if (GLCanvas3D* canvas = plater->get_current_canvas3D())
-                canvas->zoom_to_bed();
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("view_fit_bed", L("Fit Bed to View"), L("View"), [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            if (GLCanvas3D* canvas = plater->get_current_canvas3D())
-                canvas->zoom_to_bed();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("view_toggle_perspective", L("Toggle Perspective"), L("View"), [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->get_camera().select_next_type();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("reset_window_layout", L("Reset Window Layout"), L("View"), "toolbar_reset", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->reset_window_layout();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Object ----
-    add_with_icon("obj_delete", L("Delete Selected"), L("Object"), "delete", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return !p->is_selection_empty(); }, [](Plater* p) { p->remove_selected(); });
-    });
-    add_with_icon("obj_delete_all", L("Delete All Objects"), L("Object"), "delete", [](const std::string&) {
-        return object_op(
-            wxGetApp().plater(), [](Plater* p) { return p->can_delete_all(); }, [](Plater* p) { p->delete_all_objects_from_model(); });
-    });
-    add("select_all", L("Select All Objects"), L("Object"), [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        ensure_3d_view(plater);
-        plater->select_all();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("deselect_all", L("Deselect All"), L("Object"), [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->deselect_all();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("obj_mirror_x", L("Mirror X"), L("Object"), "menu_mirror_x", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->can_mirror(); }, [](Plater* p) { p->mirror(Axis::X); });
-    });
-    add_with_icon("obj_mirror_y", L("Mirror Y"), L("Object"), "menu_mirror_y", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->can_mirror(); }, [](Plater* p) { p->mirror(Axis::Y); });
-    });
-    add_with_icon("obj_mirror_z", L("Mirror Z"), L("Object"), "menu_mirror_z", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->can_mirror(); }, [](Plater* p) { p->mirror(Axis::Z); });
-    });
-    add_with_icon("obj_split_objects", L("Split to Objects"), L("Object"), "menu_split_objects", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->can_split_to_objects(); }, [](Plater* p) { p->split_object(true); });
-    });
-    add_with_icon("obj_split_parts", L("Split to Parts"), L("Object"), "menu_split_parts", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->can_split_to_volumes(); }, [](Plater* p) { p->split_volume(); });
-    });
-    add("obj_center", L("Center Selected on Plate"), L("Object"), [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return !p->is_selection_empty(); }, [](Plater* p) { p->center_selection(); });
-    });
-    add_with_icon("obj_drop", L("Drop to Bed"), L("Object"), "toolbar_flatten", [](const std::string&) {
-        return object_op(wxGetApp().plater(), [](Plater* p) { return p->get_selection().can_drop(); }, [](Plater* p) { p->drop_selection(); });
-    });
-    add("obj_fit_volume", L("Scale to Fit Print Volume"), L("Object"), [](const std::string&) {
-        return object_op(
-            wxGetApp().plater(), [](Plater* p) { return p->can_scale_to_print_volume(); },
-            [](Plater* p) { p->scale_selection_to_fit_print_volume(); });
-    });
-    add_with_icon("obj_instances_up", L("Increase Instances"), L("Object"), "instance_add", [](const std::string&) {
-        return object_op(
-            wxGetApp().plater(), [](Plater* p) { return p->can_increase_instances(); }, [](Plater* p) { p->increase_instances(); });
-    });
-    add_with_icon("obj_instances_down", L("Decrease Instances"), L("Object"), "instance_remove", [](const std::string&) {
-        return object_op(
-            wxGetApp().plater(), [](Plater* p) { return p->can_decrease_instances(); }, [](Plater* p) { p->decrease_instances(); });
-    });
-    add_with_icon("obj_arrange", L("Auto-Arrange"), L("Object"), "toolbar_arrange", [](const std::string&) {
-        return arrange_op(wxGetApp().plater(), [](Plater* p) { p->arrange(); }, _L("There are no objects to arrange."));
-    });
-    add_with_icon("obj_orient", L("Auto-Orient"), L("Object"), "toolbar_orient", [](const std::string&) {
-        return arrange_op(wxGetApp().plater(), [](Plater* p) { p->orient(); }, _L("There are no objects to orient."));
-    });
-
-    // ---- Object structure ---- (the object list's context menus and the plate menu's Order By)
-    // Change Type is in the part menus only: without part rows, set_volume_type() would change every
-    // part of a selected object, which no menu offers.
-    auto add_type = [&](std::string key, std::string title, ModelVolumeType type) {
-        add(std::move(key), std::move(title), L("Object"), [type](const std::string&) {
-            ObjectList* list = object_list_in_3d_view();
-            if (list == nullptr)
-                return AppActionRunResult{};
-            if (selected_rows(*list, itVolume).empty())
-                return AppActionRunResult{AppActionRunResult::Level::Info, _L("Select a part first."), false};
-            const wxString why = list->set_volume_type(type, true, /*show_errors=*/false);
-            if (!why.empty())
-                return AppActionRunResult{AppActionRunResult::Level::Error, why};
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        });
-    };
-    add_type("obj_type_part", L("Change Type to Part"), ModelVolumeType::MODEL_PART);
-    add_type("obj_type_negative", L("Change Type to Negative Part"), ModelVolumeType::NEGATIVE_VOLUME);
-    add_type("obj_type_modifier", L("Change Type to Modifier"), ModelVolumeType::PARAMETER_MODIFIER);
-    add_type("obj_type_support_blocker", L("Change Type to Support Blocker"), ModelVolumeType::SUPPORT_BLOCKER);
-    add_type("obj_type_support_enforcer", L("Change Type to Support Enforcer"), ModelVolumeType::SUPPORT_ENFORCER);
-    add_type("obj_type_precise_seam", L("Change Type to Precise Seam"), ModelVolumeType::PRECISE_SEAM_CENTER);
-    add("obj_rename", L("Rename"), L("Object"), [](const std::string& param) {
-        ObjectList* list = object_list_in_3d_view();
-        if (list == nullptr)
-            return AppActionRunResult{};
-        const wxDataViewItemArray rows = selected_rows(*list, itObject | itVolume);
-        if (rows.size() != 1)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Select one object or part first."), false};
-        if (param.empty())
-            list->rename_item();
-        else if (!list->rename_item(rows.front(), from_u8(param)))
-            return AppActionRunResult{AppActionRunResult::Level::Error,
-                                      _L("Invalid name, the following characters are not allowed:") + " <>:/\\|?*\""};
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("obj_set_instances", L("Set Number of Instances"), L("Object"), "instance_add", [](const std::string& param) {
-        Plater*     plater = wxGetApp().plater();
-        ObjectList* list   = object_list_in_3d_view();
-        if (list == nullptr)
-            return AppActionRunResult{};
-        const std::optional<int> count = param.empty() ? std::nullopt : NativeCommands::parse_count(param);
-        if (!param.empty() && (!count || *count > 1000))
-            return AppActionRunResult{AppActionRunResult::Level::Error, from_u8("The number of instances is a whole number from 1 to 1000.")};
-        if (count == 0)
-            return AppActionRunResult{AppActionRunResult::Level::Error, from_u8("0 instances would delete the object; use obj_delete.")};
-        const int obj_idx = plater->get_selected_object_idx();
-        if (obj_idx < 0)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Select an object first."), false};
-        // The menu item is enabled by can_increase_instances(); each of its reasons gets a message.
-        const ModelObject* object = plater->model().objects[obj_idx];
-        if (list->has_selected_cut_object())
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("A cut object keeps its number of instances.")};
-        if (std::any_of(object->instances.begin(), object->instances.end(), [](const ModelInstance* i) { return !i->printable; }))
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("Make every instance of the object printable first.")};
-        if (!plater->can_increase_instances())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Wait for the running background job to finish."), false};
-        if (!count) {
-            plater->set_number_of_copies();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        plater->set_number_of_copies(*count);
-        return with_reply({{"object", obj_idx}, {"instances", object->instances.size()}});
-    });
-    add("obj_assemble", L("Assemble"), L("Object"), [](const std::string&) {
-        ObjectList* list = object_list_in_3d_view();
-        if (list == nullptr)
-            return AppActionRunResult{};
-        // Assemble is in the menu of two or more selected objects only; can_merge_to_multipart_object()
-        // alone accepts one, which merge() would replace with an "Assembly" of one.
-        if (selected_rows(*list, itObject | itInstance).size() < 2)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Select two or more objects first."), false};
-        if (!list->can_merge_to_multipart_object())
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("Cut objects can't be assembled.")};
-        list->merge(true);
-        const ModelObjectPtrs& objects = wxGetApp().plater()->model().objects;
-        return with_reply({{"object", objects.size() - 1}, {"name", objects.back()->name}});
-    });
-    add("obj_instances_to_objects", L("Set as Individual Objects"), L("Object"), [](const std::string&) {
-        Plater*     plater = wxGetApp().plater();
-        ObjectList* list   = object_list_in_3d_view();
-        if (list == nullptr)
-            return AppActionRunResult{};
-        if (!plater->can_set_instance_to_object())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Select an object with more than one instance first."), false};
-        const int    obj_idx = plater->get_selected_object_idx();
-        const size_t before  = plater->model().objects.size();
-        list->split_instances();
-        nlohmann::json objects = nlohmann::json::array({obj_idx});
-        for (size_t i = before; i < plater->model().objects.size(); ++i)
-            objects.push_back(i);
-        return with_reply({{"objects", objects}});
-    });
-    auto add_order = [&](std::string key, std::string title, ObjectOrder order) {
-        add(std::move(key), std::move(title), L("Object"), [order](const std::string& param) {
-            Plater*     plater = wxGetApp().plater();
-            ObjectList* list   = object_list_in_3d_view();
-            if (list == nullptr)
-                return AppActionRunResult{};
-            if (!param.empty() && param != "all")
-                return AppActionRunResult{AppActionRunResult::Level::Error,
-                                          from_u8("The param is all, to order every plate, or nothing for the current plate.")};
-            const bool all = param == "all";
-            if (all ? plater->model().objects.empty() : plater->get_partplate_list().get_selected_plate()->empty())
-                return AppActionRunResult{AppActionRunResult::Level::Info, _L("There are no objects to order."), false};
-            // order_objects() only shows a notification while a gizmo is open.
-            if (plater->get_view3D_canvas3D()->get_gizmos_manager().get_current_type() != GLGizmosManager::Undefined)
-                return AppActionRunResult{AppActionRunResult::Level::Error, _L("Error: Please close all toolbar menus first")};
-            list->order_objects(order, all);
-            return ordered(*plater, order, all);
-        });
-    };
-    add_order("obj_order_by_name", L("Order by Name"), ObjectOrder::Name);
-    add_order("obj_order_by_filament", L("Order by Filament"), ObjectOrder::Filament);
-    add_order("obj_order_by_height", L("Order by Height"), ObjectOrder::Height);
-    add_order("obj_order_by_size", L("Order by Size"), ObjectOrder::Size);
-
-    // ---- Add Primitive ---- (the Add > Add Primitive submenu; creates a new object)
-    // A size param holds the dimensions the size dialog asks for, in its order, and skips the dialog.
-    auto add_primitive = [&](std::string key, std::string title, std::string icon, const char* type_name) {
-        add_with_icon(key, std::move(title), L("Add Primitive"), std::move(icon), [key, type_name](const std::string& param) {
-            Plater*     plater = wxGetApp().plater();
-            ObjectList* list   = wxGetApp().obj_list();
-            if (plater == nullptr || list == nullptr)
-                return AppActionRunResult{};
-            ensure_3d_view(plater);
-            if (!list->can_add_shape_object())
-                return AppActionRunResult{AppActionRunResult::Level::Error,
-                                          _L("Deselect all objects to add a primitive object. To add a shape to the selected object, "
-                                             "use its Add Part menu.")};
-            std::vector<double> size;
-            if (!param.empty()) {
-                const std::optional<std::vector<double>> parsed = NativeCommands::parse_sizes(param);
-                if (!parsed || parsed->size() != primitive_size_names(type_name).size())
-                    return AppActionRunResult{AppActionRunResult::Level::Error,
-                                              from_u8(std::string("The size is ") + NativeCommands::find(key)->param.help + ".")};
-                size = *parsed;
-            }
-            list->load_generic_subobject(type_name, ModelVolumeType::INVALID, true, size);
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        });
-    };
-    add_primitive("add_primitive_cube", L("Cube"), "menu_obj_cube", "Cube");
-    add_primitive("add_primitive_cylinder", L("Cylinder"), "menu_obj_cylinder", "Cylinder");
-    add_primitive("add_primitive_sphere", L("Sphere"), "menu_obj_sphere", "Sphere");
-    add_primitive("add_primitive_cone", L("Cone"), "menu_obj_cone", "Cone");
-    add_primitive("add_primitive_disc", L("Disc"), "menu_obj_disc", "Disc");
-    add_primitive("add_primitive_torus", L("Torus"), "menu_obj_torus", "Torus");
-    add_with_icon("add_primitive_text", L("Text"), L("Add Primitive"), "menu_obj_text", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (plater) {
-            ensure_3d_view(plater);
-            if (GLCanvas3D* canvas = plater->canvas3D())
-                canvas->clear_popup_menu_position();
-            MenuFactory::add_text_volume(ModelVolumeType::INVALID);
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("add_primitive_svg", L("SVG"), L("Add Primitive"), "menu_obj_svg", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        ensure_3d_view(plater);
-        GLCanvas3D* canvas = plater->canvas3D();
-        if (canvas != nullptr)
-            canvas->clear_popup_menu_position();
-        if (param.empty()) {
-            MenuFactory::add_svg_volume(ModelVolumeType::INVALID);
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        // What the dialog path does once a file is picked: a new object with nothing selected, else
-        // a part of the selected object.
-        AppActionRunResult fail;
-        const auto         path = path_param(param, false, fail);
-        if (!path)
-            return fail;
-        auto* svg = canvas != nullptr ? dynamic_cast<GLGizmoSVG*>(canvas->get_gizmos_manager().get_gizmo(GLGizmosManager::Svg)) : nullptr;
-        if (svg == nullptr || !svg->create_volume(into_u8(from_path(*path)), ModelVolumeType::MODEL_PART))
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("The SVG file could not be added.")};
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Add Handy models ---- (the Add > Add Handy models submenu)
-    const std::vector<MenuFactory::HandyModel>& handy = MenuFactory::handy_models();
-    for (std::size_t i = 0; i < handy.size(); ++i) {
-        add("add_handy_" + std::string(handy[i].key), handy[i].label, L("Add Handy models"),
-            [i](const std::string&) {
-                if (Plater* plater = wxGetApp().plater())
-                    ensure_3d_view(plater);
-                MenuFactory::load_handy_model(i);
-                return AppActionRunResult{AppActionRunResult::Level::Success};
-            });
+    {
+        // Adding the part is the call's undo step; selecting its object is not a step of its own.
+        Plater::SuppressSnapshots quiet(&plater);
+        Ops::select_targets(object);
     }
-
-    // ---- Plate ----
-    add_with_icon("plate_add", L("Add Plate"), L("Plate"), "toolbar_add_plate", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        if (!plater->can_add_plate())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Cannot add another plate (maximum reached).")};
-        plater->add_plate();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("plate_duplicate", L("Duplicate Plate"), L("Plate"), "menu_copy", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        if (!plater->can_add_plate())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Cannot duplicate a plate (maximum reached).")};
-        plater->duplicate_plate();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("plate_delete", L("Delete Plate"), L("Plate"), "delete", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        if (!plater->can_delete_plate())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Cannot delete the only plate.")};
-        plater->delete_plate();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("plate_rename", L("Rename Plate"), L("Plate"), "plate_name_edit", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        PartPlate* curr = plater->get_partplate_list().get_curr_plate();
-        PlateNameEditDialog dlg((wxWindow*) wxGetApp().mainframe, wxID_ANY, _L("Edit Plate Name"));
-        dlg.set_plate_name(from_u8(curr->get_plate_name()));
-        if (dlg.ShowModal() == wxID_YES)
-            plater->rename_plate(plater->get_partplate_list().get_curr_plate_index(), dlg.get_plate_name().ToUTF8().data());
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("plate_toggle_lock", L("Toggle Plate Lock"), L("Plate"), "lock_normal", [](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        PartPlateList& plates = plater->get_partplate_list();
-        const int index       = plates.get_curr_plate_index();
-        plater->take_snapshot("lock partplate");
-        plates.lock_plate(index, !plates.is_locked(index));
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("plate_goto", L("Go to Plate"), L("Plate"), "go_next_plate", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (!is_fff_plater(plater))
-            return plate_unavailable();
-        PartPlateList& plates = plater->get_partplate_list();
-        const int count       = plates.get_plate_count();
-        if (count <= 0)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("No plates available.")};
-        int index = 0;
-        try {
-            index = std::stoi(param);
-        } catch (const std::exception&) {}
-        index = std::clamp(index, 0, count - 1);
-        plater->select_plate(index, false);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Printer / device connection ----
-    add_with_icon("sync_ams", L("Synchronize Filament List from AMS"), L("Printer"), "ams_fila_sync", [](const std::string&) {
-        Plater* plater     = wxGetApp().plater();
-        DeviceManager* dev = wxGetApp().getDeviceManager();
-        if (dev && dev->get_selected_machine() && plater) {
-            plater->sidebar().sync_ams_list();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Info, _L("Connect a printer to synchronize the AMS filament list.")};
-    });
-
-    // ---- Filament slots ----
-    // The + and - buttons above the filament list and a slot's Delete menu item. They show for printers
-    // that take several filaments through one extruder (Sidebar::show_SEMM_buttons()), and a G-code file
-    // shown in place of a project has its own filament list.
-    const auto filament_slots_unavailable = [](Plater* plater) -> std::optional<AppActionRunResult> {
-        if (!is_fff_plater(plater) || plater->using_exported_file())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Filament slots belong to a filament (FFF) project, not to a G-code file.")};
-        if (!Sidebar::should_show_SEMM_buttons())
-            return AppActionRunResult{AppActionRunResult::Level::Info,
-                                      _L("This printer has one filament per extruder; change the number of extruders in the printer settings.")};
-        return std::nullopt;
-    };
-    add_with_icon("filament_add", L("Add Filament Slot"), L("Filament"), "add_filament", [filament_slots_unavailable](const std::string&) {
-        Plater* plater = wxGetApp().plater();
-        if (const auto refused = filament_slots_unavailable(plater))
-            return *refused;
-        const PresetBundle& bundle = *wxGetApp().preset_bundle;
-        if (bundle.filament_presets.size() >= MAXIMUM_EXTRUDER_NUMBER)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("No more filament slots can be added.")};
-        // A new physical slot goes after the physical ones; mixed filaments move up by one.
-        const size_t slot = bundle.num_physical_filaments() + 1;
-        plater->sidebar().add_filament();
-        plater->sidebar().update_filaments_counter();
-        return AppActionRunResult{AppActionRunResult::Level::Success, format_wxstr(_L("Added filament slot %1%."), slot)};
-    });
-    add_with_icon("filament_delete", L("Delete Filament Slot"), L("Filament"), "delete_filament", [filament_slots_unavailable](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (const auto refused = filament_slots_unavailable(plater))
-            return *refused;
-        const PresetBundle& bundle   = *wxGetApp().preset_bundle;
-        const size_t        physical = bundle.num_physical_filaments();
-        if (physical < 2)
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("The only filament slot cannot be deleted.")};
-        // Without a slot, the last physical one, as the - button.
-        size_t slot = physical;
-        if (!param.empty()) {
-            try {
-                slot = size_t(std::stoul(param));
-            } catch (const std::exception&) {
-                slot = 0;
-            }
-            if (slot < 1 || slot > bundle.filament_presets.size())
-                return AppActionRunResult{AppActionRunResult::Level::Error,
-                                          format_wxstr(_L("Filament slot must be 1 to %1%."), bundle.filament_presets.size())};
-            if (bundle.is_mixed_filament(slot - 1))
-                return AppActionRunResult{AppActionRunResult::Level::Error,
-                                          format_wxstr(_L("Filament slot %1% is a mixed filament; delete it from the mixed filament list."), slot)};
-        }
-        plater->sidebar().delete_filament(slot - 1);
-        plater->sidebar().update_filaments_counter();
-        return AppActionRunResult{AppActionRunResult::Level::Success, format_wxstr(_L("Deleted filament slot %1%."), slot)};
-    });
-
-    // ---- Presets / cloud ----
-    add_with_icon("preset_bundle", L("Open Preset Bundle"), L("Presets"), "menu_edit_preset", [](const std::string&) {
-        wxGetApp().open_presetbundledialog();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("sync_presets", L("Sync Presets"), L("Presets"), "printer_sync_ok", [](const std::string&) {
-        if (!wxGetApp().is_user_login())
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("Sign in to sync presets.")};
-        wxGetApp().restart_sync_user_preset();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Import ----
-    add_with_icon("import_file", L("Import 3MF/STL/STEP/SVG/OBJ/AMF"), L("Import"), "menu_open", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-#ifdef __APPLE__
-            plater->add_model();
-#else
-            plater->add_file();
-#endif
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path = path_param(param, false, fail);
-        if (!path)
-            return fail;
-        if (plater->load_files(std::vector<boost::filesystem::path>{*path}).empty())
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("Nothing was imported.")};
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("import_zip_archive", L("Import ZIP Archive"), L("Import"), "menu_open", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->import_zip_archive();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("import_configs", L("Import Configs"), L("Import"), "menu_open", [](const std::string& param) {
-        MainFrame* mf = wxGetApp().mainframe;
-        if (mf == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            mf->load_config_file();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        AppActionRunResult fail;
-        const auto         path      = path_param(param, false, fail);
-        const auto         overwrite = path ? import_overwrites(param, fail) : std::nullopt;
-        if (!overwrite)
-            return fail;
-        const std::string file = Mcp::path_to_utf8(*path);
-        if (is_gcode_file(file)) {
-            if (!mf->load_config_file(file))
-                return AppActionRunResult{AppActionRunResult::Level::Error, _L("The configuration was not loaded.")};
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        for (const char* ext : {".json", ".zip", ".orca_printer", ".orca_filament", ".orca_bundle"})
-            if (boost::iends_with(file, ext))
-                return import_preset_file(*mf, file, *overwrite);
-        return AppActionRunResult{AppActionRunResult::Level::Error,
-                                  "Not a preset file: give a .json, .zip, .orca_printer, .orca_filament, .orca_bundle or .gcode"};
-    });
-
-    // ---- Export extras ----
-    add_with_icon("export_stl_multi", L("Export All Objects as STLs"), L("Export"), "save", [](const std::string& param) {
-        Plater* plater = wxGetApp().plater();
-        if (plater == nullptr)
-            return AppActionRunResult{};
-        if (param.empty()) {
-            plater->export_stl(false, false, true);
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        std::string err;
-        auto        pp  = Mcp::parse_path_param(param, err);
-        auto        dir = pp ? Mcp::resolve_output_dir(pp->path, err) : std::nullopt;
-        if (!dir)
-            return AppActionRunResult{AppActionRunResult::Level::Error, from_u8(err)};
-        plater->export_stl(false, false, true, FT_STL, from_path(*dir));
-        return AppActionRunResult{AppActionRunResult::Level::Success, from_u8(dir->string())};
-    });
-    add_with_icon("export_drc_single", L("Export All Objects as DRC (one file)"), L("Export"), "save", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->export_stl(false, false, false, FT_DRC);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("export_drc_multi", L("Export All Objects as DRCs"), L("Export"), "save", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->export_stl(false, false, true, FT_DRC);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("export_toolpaths_obj", L("Export Toolpaths as OBJ"), L("Export"), "custom-gcode_gcode", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater())
-            plater->export_toolpaths_to_obj();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("export_config", L("Export Preset Bundle"), L("Export"), "save", [](const std::string& param) {
-        if (param.empty()) {
-            if (MainFrame* mf = wxGetApp().mainframe)
-                mf->export_config();
-            return AppActionRunResult{AppActionRunResult::Level::Success};
-        }
-        std::string err;
-        auto        pp  = Mcp::parse_path_param(param, err);
-        auto        dir = pp ? Mcp::resolve_output_dir(pp->path, err) : std::nullopt;
-        if (!dir)
-            return AppActionRunResult{AppActionRunResult::Level::Error, from_u8(err)};
-        // The dialog MainFrame::export_config() opens, given the folder its OK writes to.
-        ExportConfigsDialog dlg(nullptr, from_path(*dir));
-        if (dlg.ShowModal() != wxID_OK)
-            return AppActionRunResult{AppActionRunResult::Level::Error, _L("Nothing was exported.")};
-        return AppActionRunResult{AppActionRunResult::Level::Success, from_path(*dir)};
-    });
-
-    // ---- Help ---- (mirrors the top-bar Help menu, plus the wiki/YouTube links)
-    add("help_keyboard_shortcuts", L("Keyboard Shortcuts"), L("Help"), [](const std::string&) {
-        wxGetApp().keyboard_shortcuts(ShortcutContext::Global);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("help_setup_wizard", L("Setup Wizard"), L("Help"), [](const std::string&) {
-        wxGetApp().ShowUserGuide();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("help_open_config_folder", L("Show Configuration Folder"), L("Help"), "open_project", [](const std::string&) {
-        Slic3r::GUI::desktop_open_datadir_folder();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("help_migrate_filament_presets", L("Migrate Filament Presets"), L("Help"), [](const std::string&) {
-        wxGetApp().check_legacy_user_filament_presets(true);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("help_troubleshoot", L("Troubleshoot Center"), L("Help"), [](const std::string&) {
-        wxGetApp().troubleshoot();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("help_network_test", L("Open Network Test"), L("Help"), [](const std::string&) {
-        NetworkTestDialog dlg(wxGetApp().mainframe);
-        dlg.ShowModal();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("help_benchmark_3d_scene", L("Benchmark 3D Scene"), L("Help"), [](const std::string&) {
-        run_scene_benchmark();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("help_tip_of_the_day", L("Show Tip of the Day"), L("Help"), "info", [](const std::string&) {
-        if (Plater* plater = wxGetApp().plater()) {
-            plater->get_dailytips()->open();
-            if (GLCanvas3D* canvas = plater->get_current_canvas3D())
-                canvas->set_as_dirty();
-        }
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("help_check_updates", L("Check for Updates"), L("Help"), "refresh", [](const std::string&) {
-        wxGetApp().check_new_version_sf(true, 1);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("help_about", L("About OrcaSlicer"), L("Help"), "OrcaSlicer_gradient_circle", [](const std::string&) {
-        Slic3r::GUI::about();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add_with_icon("open_wiki", L("Open Wiki"), L("Help"), "link_wiki_img", [](const std::string&) {
-        wxLaunchDefaultBrowser("https://www.orcaslicer.com/wiki/", wxBROWSER_NEW_WINDOW);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("open_youtube", L("Open YouTube Channel"), L("Help"), [](const std::string&) {
-        wxLaunchDefaultBrowser("https://www.youtube.com/@OfficialOrcaSlicer/videos", wxBROWSER_NEW_WINDOW);
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-
-    // ---- Plugins ----
-    add("open_plugins", L("Open Plugins"), L("Plugins"), [](const std::string&) {
-        wxGetApp().open_plugins_dialog();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("refresh_plugins", L("Refresh Plugins"), L("Plugins"), [](const std::string&) {
-        wxGetApp().refresh_plugins();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("install_plugin", L("Install Plugin"), L("Plugins"), [](const std::string&) {
-        open_plugin_hub();
-        return AppActionRunResult{AppActionRunResult::Level::Success};
-    });
-    add("install_local_plugin", L("Install Local Plugin"), L("Plugins"), [](const std::string& param) {
-        MainFrame* mf = wxGetApp().mainframe;
-        if (mf == nullptr)
-            return AppActionRunResult{};
-        boost::filesystem::path package;
-        if (param.empty()) {
-            wxFileDialog dialog(mf, _L("Select plugin package"), wxEmptyString, wxEmptyString, _L("Plugin files (*.py;*.whl)|*.py;*.whl"),
-                                wxFD_OPEN | wxFD_FILE_MUST_EXIST);
-            if (dialog.ShowModal() != wxID_OK)
-                return AppActionRunResult{AppActionRunResult::Level::Success};
-            package = into_path(dialog.GetPath());
-        } else {
-            AppActionRunResult fail;
-            const auto         path = path_param(param, false, fail);
-            if (!path)
-                return fail;
-            package = *path;
-        }
-        wxString   message;
-        const bool installed = install_local_plugin_package(package, mf, message);
-        wxGetApp().update_plugins_dialog();
-        if (message.IsEmpty()) // the overwrite prompt was cancelled
-            return AppActionRunResult{AppActionRunResult::Level::Info, _L("The plugin was not installed."), false};
-        return AppActionRunResult{installed ? AppActionRunResult::Level::Success : AppActionRunResult::Level::Error, message};
-    });
-
-    describe_commands(out);
-    return out;
+    return type == "negative" ? ModelVolumeType::NEGATIVE_VOLUME :
+           type == "modifier" ? ModelVolumeType::PARAMETER_MODIFIER :
+                                ModelVolumeType::MODEL_PART;
 }
 
 } // namespace
 
-const std::vector<NativeCommand>& NativeCommands::catalog()
+AppActionRunResult MenuItems::add_primitive_text(const json& args)
 {
-    static const std::vector<NativeCommand> commands = build_command_catalog();
-    return commands;
+    Plater* plater = wxGetApp().plater();
+    if (plater) {
+        ensure_3d_view(plater);
+        const Ops::Outcome<ModelVolumeType> type = part_type(*plater, args);
+        if (!type)
+            return refused(type.refusal());
+        if (GLCanvas3D* canvas = plater->canvas3D())
+            canvas->clear_popup_menu_position();
+        MenuFactory::add_text_volume(type.value());
+    }
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
 }
 
-std::unique_ptr<AppAction> NativeCommands::make_action(const NativeCommand& command)
+AppActionRunResult MenuItems::add_primitive_svg(const json& args)
 {
-    return std::make_unique<CommandAction>(command);
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    ensure_3d_view(plater);
+    GLCanvas3D* canvas = plater->canvas3D();
+    if (canvas != nullptr)
+        canvas->clear_popup_menu_position();
+    const Ops::Outcome<ModelVolumeType> type = part_type(*plater, args);
+    if (!type)
+        return refused(type.refusal());
+    // Without a path the file dialog asks for the file, as the action does; the object and type named still apply.
+    if (!args.contains("path")) {
+        MenuFactory::add_svg_volume(type.value());
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    }
+    // What the dialog path does once a file is picked: a new object with nothing selected, else
+    // a part of the selected object.
+    AppActionRunResult fail;
+    const auto         path = path_argument(args, false, fail);
+    if (!path)
+        return fail;
+    auto* svg = canvas != nullptr ? dynamic_cast<GLGizmoSVG*>(canvas->get_gizmos_manager().get_gizmo(GLGizmosManager::Svg)) : nullptr;
+    const ModelVolumeType volume_type = type.value() == ModelVolumeType::INVALID ? ModelVolumeType::MODEL_PART : type.value();
+    if (svg == nullptr || !svg->create_volume(into_u8(from_path(*path)), volume_type))
+        return AppActionRunResult{AppActionRunResult::Level::Error, _L("The SVG file could not be added.")};
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
 }
 
-const NativeCommand* NativeCommands::find(const std::string& key)
+// ---- Add Handy models ---- (the Add > Add Handy models submenu)
+AppActionRunResult MenuItems::add_handy(std::size_t index)
 {
-    for (const NativeCommand& c : catalog())
-        if (c.key == key)
-            return &c;
+    if (Plater* plater = wxGetApp().plater())
+        ensure_3d_view(plater);
+    MenuFactory::load_handy_model(index);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Plate ----
+AppActionRunResult MenuItems::plate_add()
+{
+    Plater* plater = wxGetApp().plater();
+    if (!is_fff_plater(plater))
+        return plate_unavailable();
+    if (!plater->can_add_plate())
+        return AppActionRunResult{AppActionRunResult::Level::Info, _L("Cannot add another plate (maximum reached).")};
+    plater->add_plate();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Import ----
+AppActionRunResult MenuItems::import_file()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+#ifdef __APPLE__
+    plater->add_model();
+#else
+    plater->add_file();
+#endif
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::import_zip_archive()
+{
+    if (Plater* plater = wxGetApp().plater())
+        plater->import_zip_archive();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Export extras ----
+AppActionRunResult MenuItems::export_stl_multi()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    if (const std::optional<Ops::Refusal> refusal = Ops::export_objects_refusal("stl", {}, true, plater->model()))
+        return refused(*refusal, AppActionRunResult::Level::Info);
+    plater->export_stl(false, false, true);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::export_drc_single()
+{
+    if (Plater* plater = wxGetApp().plater())
+        plater->export_stl(false, false, false, FT_DRC);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::export_drc_multi()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    if (const std::optional<Ops::Refusal> refusal = Ops::export_objects_refusal("drc", {}, true, plater->model()))
+        return refused(*refusal, AppActionRunResult::Level::Info);
+    plater->export_stl(false, false, true, FT_DRC);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::export_toolpaths_obj()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    if (const std::optional<Ops::Refusal> refusal = Ops::toolpaths_refusal())
+        return refused(*refusal, AppActionRunResult::Level::Info);
+    plater->export_toolpaths_to_obj();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Presets and settings ----
+AppActionRunResult MenuItems::import_configs(const json& args)
+{
+    MainFrame* mf = wxGetApp().mainframe;
+    if (mf == nullptr)
+        return AppActionRunResult{};
+    if (Mcp::person_form(args)) {
+        mf->load_config_file();
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    }
+    AppActionRunResult fail;
+    const auto         path = path_argument(args, false, fail);
+    if (!path)
+        return fail;
+    const bool        overwrite = args.value("on_conflict", std::string("skip")) == "overwrite";
+    const std::string file      = Mcp::path_to_utf8(*path);
+    if (is_gcode_file(file)) {
+        if (!mf->load_config_file(file))
+            return AppActionRunResult{AppActionRunResult::Level::Error, _L("The configuration was not loaded.")};
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    }
+    for (const char* ext : {".json", ".zip", ".orca_printer", ".orca_filament", ".orca_bundle"})
+        if (boost::iends_with(file, ext))
+            return import_preset_file(*path, overwrite);
+    return AppActionRunResult{AppActionRunResult::Level::Error,
+                              "Not a preset file: give a .json, .zip, .orca_printer, .orca_filament, .orca_bundle or .gcode"};
+}
+
+AppActionRunResult MenuItems::export_config(const json& args)
+{
+    if (Mcp::person_form(args)) {
+        if (MainFrame* mf = wxGetApp().mainframe)
+            mf->export_config();
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    }
+    AppActionRunResult fail;
+    const auto         dir = dir_argument(args, fail);
+    if (!dir)
+        return fail;
+    // The dialog MainFrame::export_config() opens, given the folder its OK writes to.
+    ExportConfigsDialog dlg(nullptr, from_path(*dir));
+    if (dlg.ShowModal() != wxID_OK)
+        return AppActionRunResult{AppActionRunResult::Level::Error, _L("Nothing was exported.")};
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded, from_path(*dir)};
+}
+
+AppActionRunResult MenuItems::migrate_filament_presets()
+{
+    wxGetApp().check_legacy_user_filament_presets(true);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::set_mode(const std::string& mode)
+{
+    static const std::pair<const char*, ConfigOptionMode> modes[] = {{"simple", comSimple}, {"advanced", comAdvanced}, {"expert", comExpert}};
+    for (const auto& [name, value] : modes)
+        if (mode == name) {
+            wxGetApp().set_mode(value);
+            return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+        }
+    return AppActionRunResult{AppActionRunResult::Level::Error, from_u8("mode is simple, advanced or expert"), false};
+}
+
+// What Preferences > Developer > Developer mode does: flip the flag, keep it, refresh the UI.
+AppActionRunResult MenuItems::toggle_developer_mode()
+{
+    GUI_App&   app = wxGetApp();
+    const bool on  = !app.app_config->get_bool("developer_mode");
+    app.app_config->set_bool("developer_mode", on);
+    app.app_config->save();
+    app.update_mode();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded, on ? _L("Developer mode enabled.") : _L("Developer mode disabled.")};
+}
+
+// ---- The app ----
+// The Design tab's history is "design", else "project". Without args.history it is the shown tab's, as the Edit menu's
+// Undo and Redo choose it. The reply says which history it was and, for the Design tab's, what Mcp::design_undo_redo()
+// replies.
+AppActionRunResult MenuItems::undo_redo(const json& args, bool redo)
+{
+    std::string history = args.value("history", std::string());
+    if (history.empty()) {
+        history = "project";
+#ifdef SLIC3R_CAD
+        if (MainFrame* mf = wxGetApp().mainframe; mf != nullptr && mf->shown_design_panel() != nullptr)
+            history = "design";
+#endif
+    }
+    if (history == "design") {
+#ifdef SLIC3R_CAD
+        json reply{{"history", "design"}, {"result", Mcp::design_undo_redo(redo)}};
+        return {AppActionRunResult::Level::Succeeded, {}, true, reply.dump()};
+#else
+        throw ToolFailure("The CAD feature is off: this build of OrcaSlicer has no Design tab");
+#endif
+    }
+    return project_undo_redo(redo, /*agent=*/true);
+}
+
+// Through the function the menu calls. It shows nothing: where the menu's item would be greyed it does nothing, and
+// otherwise the Design tab's status line or the canvas shows what changed, as after the menu's.
+AppActionRunResult MenuItems::picked_undo_redo(const json& args, bool redo)
+{
+    const std::string history = args.value("history", std::string());
+    // What a pick that does nothing shows: nothing.
+    const AppActionRunResult greyed{AppActionRunResult::Level::Info, {}, false};
+#ifdef SLIC3R_CAD
+    DesignPanel* design = nullptr;
+    if (history.empty()) {
+        if (MainFrame* mf = wxGetApp().mainframe)
+            design = mf->shown_design_panel();
+    } else if (history == "design")
+        design = DesignPanel::if_built();
+    if (design != nullptr || history == "design") {
+        if (design == nullptr || !design->menu_can_undo_redo(redo))
+            return greyed;
+        design->menu_undo_redo(redo);
+        return {AppActionRunResult::Level::Succeeded, {}, true, json{{"history", "design"}}.dump()};
+    }
+#else
+    // A build without CAD has no Design tab, so no history of it to take back.
+    if (history == "design")
+        return greyed;
+#endif
+    // Plater::undo() and redo() act wherever they are called from; the menu's item is what keeps them to the 3D
+    // view with no job running.
+    const Plater* plater = wxGetApp().plater();
+    if (plater == nullptr || !(redo ? plater->can_redo() : plater->can_undo()))
+        return greyed;
+    return project_undo_redo(redo, /*agent=*/false);
+}
+
+AppActionRunResult MenuItems::open_web_page(const std::string& page)
+{
+    if (page == "wiki")
+        wxLaunchDefaultBrowser("https://www.orcaslicer.com/wiki/", wxBROWSER_NEW_WINDOW);
+    else if (page == "youtube")
+        wxLaunchDefaultBrowser("https://www.youtube.com/@OfficialOrcaSlicer/videos", wxBROWSER_NEW_WINDOW);
+    else if (page == "plugin_hub")
+        open_plugin_hub();
+    else
+        return AppActionRunResult{AppActionRunResult::Level::Error, from_u8("page is wiki, youtube or plugin_hub"), false};
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::check_for_updates()
+{
+    wxGetApp().check_new_version_sf(true, 1);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::show_config_folder()
+{
+    Slic3r::GUI::desktop_open_datadir_folder();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::benchmark_3d_scene()
+{
+    run_scene_benchmark();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- View and windows ----
+AppActionRunResult MenuItems::toggle_perspective()
+{
+    if (Plater* plater = wxGetApp().plater())
+        plater->get_camera().select_next_type();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::reset_window_layout()
+{
+    if (Plater* plater = wxGetApp().plater())
+        plater->reset_window_layout();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+std::vector<std::string> MenuItems::preferences_tabs()
+{
+    std::vector<std::string> names;
+    for (const auto& [name, tab] : kPreferencesTabs)
+        names.emplace_back(name);
+    return names;
+}
+
+AppActionRunResult MenuItems::open_window(const std::string& window, const json& args)
+{
+    GUI_App& app = wxGetApp();
+    if (window == "preferences") {
+        if (Mcp::person_form(args)) {
+            app.open_preferences();
+            return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+        }
+        // The tab to show, and the preference whose control is scrolled into view and focused.
+        const std::string tab = args.value("tab", std::string());
+        const auto it = std::find_if(std::begin(kPreferencesTabs), std::end(kPreferencesTabs), [&](const auto& t) { return tab == t.first; });
+        if (it == std::end(kPreferencesTabs))
+            return AppActionRunResult{AppActionRunResult::Level::Error,
+                                      from_u8("tab is required: general, files, behaviour, control, graphics, online or developer")};
+        app.open_preferences(it->second, args.value("key", std::string()));
+    } else if (window == "plugins") {
+        app.open_plugins_dialog();
+    } else if (window == "action_replay") {
+        if (MainFrame* mf = app.mainframe)
+            mf->show_action_replay();
+    } else if (window == "preset_bundle") {
+        app.open_presetbundledialog();
+    } else if (window == "keyboard_shortcuts") {
+        app.keyboard_shortcuts(ShortcutContext::Global);
+    } else if (window == "setup_wizard") {
+        app.ShowUserGuide();
+    } else if (window == "network_test") {
+        NetworkTestDialog dlg(app.mainframe);
+        dlg.ShowModal();
+    } else if (window == "troubleshoot") {
+        app.troubleshoot();
+    } else if (window == "tip_of_the_day") {
+        if (Plater* plater = app.plater()) {
+            plater->get_dailytips()->open();
+            if (GLCanvas3D* canvas = plater->get_current_canvas3D())
+                canvas->set_as_dirty();
+        }
+    } else if (window == "about") {
+        Slic3r::GUI::about();
+    } else {
+        return AppActionRunResult{AppActionRunResult::Level::Error, from_u8("Unknown window \"" + window + "\""), false};
+    }
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// A PNG of the main window, saved where the person's recordings go, as the MCP screenshot tool's default.
+AppActionRunResult MenuItems::take_screenshot()
+{
+    MainFrame* mf = wxGetApp().mainframe;
+    if (mf == nullptr)
+        return AppActionRunResult{};
+    std::string                       err;
+    const std::optional<Mcp::Capture> cap = Mcp::capture_window(*mf, err);
+    if (!cap)
+        // TRN %1% is why, in English.
+        return AppActionRunResult{AppActionRunResult::Level::Error, format_wxstr(_L("The screenshot could not be taken: %1%"), err), false};
+    const boost::filesystem::path path =
+        Mcp::timestamped_path(capture_folder(Mcp::load_recording_settings(*wxGetApp().app_config)), "screenshot", ".png");
+    if (!cap->image.SaveFile(from_path(path), wxBITMAP_TYPE_PNG))
+        return AppActionRunResult{AppActionRunResult::Level::Error, _L("The screenshot could not be saved."), false};
+    notify_saved(_L("Screenshot saved"), path);
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded, {}, true, path_reply(path)};
+}
+
+// ---- Filaments, printers and plugins ----
+AppActionRunResult MenuItems::sync_ams()
+{
+    Plater* plater = wxGetApp().plater();
+    if (plater == nullptr)
+        return AppActionRunResult{};
+    const std::optional<Ops::Refusal> refusal = plater->sidebar().sync_ams_list();
+    if (!refusal)
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    // With no printer the menu item says so; otherwise the warning it showed said why.
+    if (std::string(refusal->code) == "no_printer")
+        return refused(*refusal, AppActionRunResult::Level::Info);
+    return Mcp::quiet_refusal(*refusal);
+}
+
+// The Print button's Send for the selected printer: the dialog that sends to a Bambu printer's storage, or the Send
+// G-code dialog of a print host, then the upload queue. Where the button offers no such send, it says why instead of
+// doing nothing.
+AppActionRunResult MenuItems::send_gcode(const json& args)
+{
+    if (wxGetApp().plater() == nullptr)
+        return AppActionRunResult{};
+    Ops::OpenPrintDialogArgs op;
+    op.send = true;
+    if (const std::string err = Mcp::read_print_plates(args, op.plate, op.all); !err.empty())
+        return AppActionRunResult{AppActionRunResult::Level::Error, from_u8(err)};
+    if (const Ops::Outcome<Ops::Done> opened = Ops::open_print_dialog(op); !opened)
+        return refused(opened.refusal());
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+AppActionRunResult MenuItems::install_local_plugin(const json& args)
+{
+    MainFrame* mf = wxGetApp().mainframe;
+    if (mf == nullptr)
+        return AppActionRunResult{};
+    boost::filesystem::path package;
+    // The person's form asks before it replaces a plugin installed already; a call with a path is told by overwrite.
+    std::optional<bool> overwrite;
+    if (Mcp::person_form(args)) {
+        wxFileDialog dialog(mf, _L("Select plugin package"), wxEmptyString, wxEmptyString, _L("Plugin files (*.py;*.whl)|*.py;*.whl"),
+                            wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (dialog.ShowModal() != wxID_OK)
+            return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+        package = into_path(dialog.GetPath());
+    } else {
+        AppActionRunResult fail;
+        const auto         path = path_argument(args, false, fail);
+        if (!path)
+            return fail;
+        package   = *path;
+        overwrite = args.value("overwrite", false);
+    }
+    wxString                    message;
+    std::optional<Ops::Refusal> replace_refused;
+    const bool                  installed = install_local_plugin_package(package, mf, message, overwrite, &replace_refused);
+    wxGetApp().update_plugins_dialog();
+    if (replace_refused)
+        return refused(*replace_refused, AppActionRunResult::Level::Error);
+    if (message.IsEmpty()) // the overwrite prompt was cancelled
+        return AppActionRunResult{AppActionRunResult::Level::Info, _L("The plugin was not installed."), false};
+    return AppActionRunResult{installed ? AppActionRunResult::Level::Succeeded : AppActionRunResult::Level::Error, message};
+}
+
+AppActionRunResult MenuItems::refresh_plugins()
+{
+    wxGetApp().refresh_plugins();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Scripts ----
+AppActionRunResult MenuItems::toggle_run_script_panel()
+{
+    if (wxGetApp().mainframe != nullptr)
+        wxGetApp().run_script_panel().toggle();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+// ---- Agent Activity ----
+AppActionRunResult MenuItems::toggle_agent_activity_panel()
+{
+    if (wxGetApp().mainframe != nullptr)
+        wxGetApp().agent_activity_panel().toggle();
+    return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+}
+
+namespace {
+
+// The headings of the places, in the order tools/list gives them.
+constexpr const char* kToolsAndActions = "Tools and actions";
+constexpr const char* kTheApp          = "The app";
+constexpr const char* kTheProject      = "The project";
+constexpr const char* kObjects         = "Objects";
+constexpr const char* kParts           = "Parts";
+constexpr const char* kPlates          = "Plates";
+constexpr const char* kPresets         = "Presets and settings";
+constexpr const char* kFilaments       = "Filaments";
+constexpr const char* kPrinters        = "Printers and prints";
+constexpr const char* kPlugins         = "Plugins";
+constexpr const char* kViewAndWindows  = "View and windows";
+constexpr const char* kRecordings      = "Recordings, replays and scripts";
+constexpr const char* kDrivingTheGui   = "Driving the GUI";
+constexpr const char* kHeadingOrder[]  = {kToolsAndActions, kTheApp,     kTheProject,     kObjects,   kParts,
+                                          kPlates,          kPresets,    kFilaments,      kPrinters,  kPlugins,
+                                          kViewAndWindows,  kRecordings, kDrivingTheGui};
+
+// The place a command's first word names, by that word: a name is its place, then its verb. undo and redo, shared with
+// the Design tab, have no place word: they are the app's. A preference is kept by the app, not by a preset or a
+// project, so preferences is the app's too, and calibration builds a test plate's project, so it is the plates'.
+constexpr std::pair<const char*, const char*> kPlaceWords[] = {
+    {"tool", kToolsAndActions},  {"action", kToolsAndActions}, {"app", kTheApp},
+    {"job", kTheApp},            {"preferences", kTheApp},     {"undo", kTheApp},
+    {"redo", kTheApp},           {"project", kTheProject},     {"object", kObjects},
+    {"part", kParts},            {"plate", kPlates},           {"calibration", kPlates},
+    {"preset", kPresets},        {"settings", kPresets},       {"filament", kFilaments},
+    {"printer", kPrinters},      {"print", kPrinters},         {"plugin", kPlugins},
+    {"view", kViewAndWindows},   {"window", kViewAndWindows},  {"widget", kDrivingTheGui},
+    {"keyboard", kDrivingTheGui}, {"mouse", kDrivingTheGui},   {"dialog", kDrivingTheGui},
+    {"webview", kDrivingTheGui}, {"gizmo", kDrivingTheGui},    {"recording", kRecordings},
+    {"replay", kRecordings},     {"script", kRecordings}};
+
+// The commands grouped apart from their first word, looked up before it: a screenshot is a recording's still, so the
+// agent's capture and the person's menu item are with the recordings, not with the windows.
+constexpr std::pair<const char*, const char*> kPlaceExceptions[] = {{"window_screenshot", kRecordings},
+                                                                    {"window_save_screenshot", kRecordings}};
+
+// Where `command`, in its place's group, comes in tools/list: the listing of the other commands, the manual, the
+// generic call and the app's state first, as what an agent starts with, then the places in kHeadingOrder.
+std::ptrdiff_t list_rank(const NativeCommand& command)
+{
+    static const char* const kFirst[] = {"tool_list", "tool_describe", "tool_call", "app_state"};
+    if (const auto first = std::find(std::begin(kFirst), std::end(kFirst), command.key); first != std::end(kFirst))
+        return first - std::begin(kFirst);
+    const auto place = std::find_if(std::begin(kHeadingOrder), std::end(kHeadingOrder),
+                                    [&command](const char* heading) { return command.group == heading; });
+    return std::ptrdiff_t(std::size(kFirst)) + (place - std::begin(kHeadingOrder));
+}
+
+} // namespace
+
+const char* NativeCommands::place_heading(const std::string& key)
+{
+    for (const auto& [name, heading] : kPlaceExceptions)
+        if (key == name)
+            return heading;
+    const std::string word = key.substr(0, key.find('_'));
+    for (const auto& [first, heading] : kPlaceWords)
+        if (word == first)
+            return heading;
     return nullptr;
 }
 
-const char* NativeCommands::param_type_name(CommandParamType type)
+std::vector<std::string> NativeCommands::place_headings() { return {std::begin(kHeadingOrder), std::end(kHeadingOrder)}; }
+
+std::vector<std::pair<std::string, std::string>> NativeCommands::place_exceptions()
 {
-    switch (type) {
-    case CommandParamType::Percent: return "percent";
-    case CommandParamType::Tab: return "tab";
-    case CommandParamType::Path: return "path";
-    case CommandParamType::Index: return "index";
-    case CommandParamType::Text: return "text";
-    default: return "none";
-    }
+    return {std::begin(kPlaceExceptions), std::end(kPlaceExceptions)};
 }
 
-std::optional<std::vector<double>> NativeCommands::parse_sizes(const std::string& param)
+void NativeCommands::register_all_commands(CommandCatalog& catalog, [[maybe_unused]] const CatalogOptions& options)
 {
-    std::vector<std::string> tokens;
-    boost::split(tokens, param, boost::is_any_of(" ,\t"), boost::token_compress_on);
-    std::vector<double> sizes;
-    for (const std::string& token : tokens) {
-        if (token.empty())
+    // The places' commands are gathered first, so that each takes its place's group and its place in the order
+    // (list_rank()); a stable sort keeps a place's commands in the order its file adds them.
+    // The Design tab's commands, only while the CAD feature is on, go before the GUI-driving ones; tool_list's
+    // description names them then, and undo's and redo's examples show the Design tab's history.
+    std::string design_index;
+#ifdef SLIC3R_CAD
+    if (options.cad)
+        design_index = Mcp::design_command_index();
+#endif
+    // The places register into a catalog of their own, which keeps only their commands for the sort: a source or a
+    // left-out record added to it would be lost with it. So the plugin operations' source is added to `catalog` apart
+    // (register_plugin_operations()), as are the Design commands and their left-out records.
+    CommandCatalog places;
+    Mcp::register_catalog_tools(places, design_index);
+    Mcp::register_app_tools(places, options.cad);
+    Mcp::register_project_tools(places);
+    Mcp::register_object_tools(places);
+    Mcp::register_plate_tools(places);
+    Mcp::register_preset_tools(places);
+    Mcp::register_filament_tools(places);
+    Mcp::register_printer_tools(places);
+    Mcp::register_plugin_tools(places);
+    Mcp::register_view_tools(places);
+    Mcp::register_recording_tools(places);
+    Mcp::register_gui_tools(places);
+
+    std::vector<NativeCommand> placed(places.commands().begin(), places.commands().end());
+    for (NativeCommand& command : placed) {
+        const char* heading = place_heading(command.key);
+        if (heading == nullptr)
+            throw std::logic_error("The command " + command.key + " has no place");
+        command.group = heading;
+    }
+    std::stable_sort(placed.begin(), placed.end(),
+                     [](const NativeCommand& a, const NativeCommand& b) { return list_rank(a) < list_rank(b); });
+
+    Mcp::register_plugin_operations(catalog);
+    const auto gui = std::find_if(placed.begin(), placed.end(), [](const NativeCommand& c) { return c.group == kDrivingTheGui; });
+    for (auto it = placed.begin(); it != gui; ++it)
+        catalog.add(std::move(*it));
+#ifdef SLIC3R_CAD
+    if (options.cad)
+        Mcp::register_design_tools(catalog);
+    else
+        Mcp::leave_out_design_tools(catalog, options.editor);
+#endif
+    for (auto it = gui; it != placed.end(); ++it)
+        catalog.add(std::move(*it));
+}
+
+namespace {
+
+// The process catalog: `process_catalog` owns it and is set once, under `catalog_mutex`; `published`
+// points at it from then on, so that instance() reads it without the lock.
+std::mutex                            catalog_mutex;
+std::unique_ptr<const CommandCatalog> process_catalog;
+std::atomic<const CommandCatalog*>    published{nullptr};
+
+// Builds, seals and publishes the process catalog. Under catalog_mutex.
+const CommandCatalog& publish_catalog(const NativeCommands::CatalogOptions& options)
+{
+    auto catalog = std::make_unique<CommandCatalog>();
+    NativeCommands::register_all_commands(*catalog, options);
+    catalog->seal();
+    process_catalog = std::move(catalog);
+    published.store(process_catalog.get(), std::memory_order_release);
+    return *process_catalog;
+}
+
+} // namespace
+
+void NativeCommands::build(const CatalogOptions& options)
+{
+    const std::lock_guard<std::mutex> lock(catalog_mutex);
+    if (process_catalog != nullptr)
+        throw std::logic_error("The command catalog is built already");
+    publish_catalog(options);
+}
+
+const CommandCatalog& NativeCommands::instance()
+{
+    if (const CommandCatalog* catalog = published.load(std::memory_order_acquire))
+        return *catalog;
+    const std::lock_guard<std::mutex> lock(catalog_mutex);
+    return process_catalog != nullptr ? *process_catalog : publish_catalog({});
+}
+
+json NativeCommands::action(std::string key, std::string title, std::string group, std::string icon, json args, std::string description,
+                            std::string input, std::string input_arg)
+{
+    json item{{"key", std::move(key)},   {"title", std::move(title)},
+              {"icon", std::move(icon)}, {"description", std::move(description)}, {"args", std::move(args)}};
+    // Without a group of its own the item is in its command's section.
+    if (!group.empty())
+        item["group"] = std::move(group);
+    if (!input.empty())
+        item["input"] = std::move(input);
+    if (!input_arg.empty())
+        item["input_arg"] = std::move(input_arg);
+    return item;
+}
+
+std::vector<NativeCommands::SpeedDialAction> NativeCommands::speed_dial_actions(const CommandCatalog& catalog)
+{
+    std::vector<SpeedDialAction> out;
+    for (const NativeCommand& c : catalog.commands()) {
+        // The Design tab's actions are there only while the tab is shown (ActionRegistry::materialize_design_actions()).
+        if (c.group == kDesignGroup)
             continue;
-        size_t       end   = 0;
-        const double value = string_to_double_decimal_point(token, &end);
-        if (end != token.size() || !std::isfinite(value) || value <= 0.)
-            return std::nullopt;
-        sizes.push_back(value);
+        if (c.has_own_action)
+            out.push_back({&c, nullptr});
+        if (c.actions.is_array())
+            for (const json& item : c.actions)
+                out.push_back({&c, &item});
     }
-    if (sizes.empty())
-        return std::nullopt;
-    return sizes;
+    return out;
 }
 
-std::optional<int> NativeCommands::parse_count(const std::string& param)
+namespace {
+
+// `title`, a title of `command` or of one of its actions, in the UI's language.
+wxString translated_title(const NativeCommand& command, const std::string& title)
 {
-    const std::string text  = boost::algorithm::trim_copy(param);
-    int               value = 0;
-    const char*       end   = text.data() + text.size();
-    const auto        res   = std::from_chars(text.data(), end, value);
-    if (text.empty() || res.ec != std::errc() || res.ptr != end || value < 0)
-        return std::nullopt;
-    return value;
+    const char* context = title_context(command);
+    return context != nullptr ? I18N::translate(title, context) : I18N::translate(title);
 }
 
-AppActionRunResult NativeCommands::run(const std::string& key, const std::string& param)
+} // namespace
+
+wxString NativeCommands::action_title(const NativeCommand& command) { return translated_title(command, command.title); }
+
+std::unique_ptr<AppAction> NativeCommands::make_action(const NativeCommand& command)
 {
-    GUI_App& app = wxGetApp();
-    if (app.is_closing())
+    return std::make_unique<CommandAction>(command, into_u8(action_title(command)));
+}
+
+std::unique_ptr<AppAction> NativeCommands::make_action(const NativeCommand& command, const json& command_action)
+{
+    return std::make_unique<CommandAction>(command, command_action,
+                                           into_u8(translated_title(command, command_action.at("title").get<std::string>())));
+}
+
+const NativeCommand* NativeCommands::find(const std::string& key) { return instance().find(key); }
+
+NativeCommand NativeCommands::ui_command(std::string key, std::string title, std::string group, json schema,
+                                         std::function<AppActionRunResult(const json& args)> fn, CommandCompletion completion)
+{
+    NativeCommand c;
+    c.key          = std::move(key);
+    c.title        = std::move(title);
+    c.group        = std::move(group);
+    c.input_schema = std::move(schema);
+    c.completion   = completion;
+    c.run          = [key = c.key, fn = std::move(fn), completion](const json& args, ToolContext& ctx) {
+        if (ctx.person()) {
+            AppActionRunResult shown = fn(args);
+            ToolResult         reply = from_run_result(key, shown);
+            reply.notice             = std::make_shared<const AppActionRunResult>(std::move(shown));
+            return reply;
+        }
+        // An export given its file holds the project from before it starts, and the call waits for the file.
+        const bool         exports = completion == CommandCompletion::Deferred && !Mcp::person_form(args);
+        AppActionRunResult result;
+        Ops::ExportTicket  ticket; // empty without a plater
+        ctx.run_ui([&]() -> json {
+            Plater* plater = exports ? app_plater() : nullptr;
+            if (exports)
+                ctx.begin_operation();
+            if (plater != nullptr) {
+                ticket.seq_before = plater->export_seq();
+                ticket.revision   = plater->project_revision();
+            }
+            result = fn(args);
+            if (plater != nullptr) {
+                ticket.seq_after = plater->export_seq();
+                if (const auto run = plater->export_run(ticket.seq_after))
+                    ticket.path = run->path;
+            }
+            return json();
+        });
+        ToolResult reply = from_run_result(key, result);
+        if (!exports) {
+            Mcp::settle(ctx);
+            return reply;
+        }
+        if (reply.is_error)
+            return reply;
+        if (ticket.seq_after == ticket.seq_before)
+            return ToolResult::error(result.message.empty() ? "The export did not start." : into_u8(result.message));
+        return Mcp::await_gcode_export(ctx, ticket);
+    };
+    return c;
+}
+
+NativeCommand NativeCommands::long_command(std::string key, std::string title, std::string group, json schema, CommandFn fn, bool inline_call)
+{
+    NativeCommand c;
+    c.key          = std::move(key);
+    c.title        = std::move(title);
+    c.group        = std::move(group);
+    c.input_schema = std::move(schema);
+    c.inline_call  = inline_call;
+    c.run          = [key = c.key, fn = std::move(fn), inline_call](const json& args, ToolContext& ctx) {
+        // A person's pick is on the UI thread, which a long function must not hold.
+        if (ctx.person() && !inline_call)
+            return ctx.submit(key, args);
+        return fn(args, ctx);
+    };
+    return c;
+}
+
+AppActionRunResult NativeCommands::refused(const Ops::Refusal& refusal, AppActionRunResult::Level level)
+{
+    AppActionRunResult result{level, refusal.translated(), false};
+    result.refusal = std::make_shared<const Ops::Refusal>(refusal);
+    return result;
+}
+
+NativeCommand NativeCommands::with_person_form(NativeCommand tool, std::function<AppActionRunResult(const json& action_args)> person,
+                                               bool person_form_behind_dialogs)
+{
+    tool.input_schema = Mcp::with_silent(std::move(tool.input_schema), Mcp::person_forms(tool));
+    return with_menu_item_forms(std::move(tool), std::move(person), person_form_behind_dialogs);
+}
+
+NativeCommand NativeCommands::with_menu_item_forms(NativeCommand tool, std::function<AppActionRunResult(const json& action_args)> person,
+                                             bool person_form_behind_dialogs, std::vector<json> own_forms)
+{
+    // The actions a call's arguments are matched against, kept apart from the tool this returns.
+    NativeCommand forms;
+    forms.has_own_action = tool.has_own_action;
+    forms.actions        = tool.actions;
+    // The person's form runs as a ui_command() function does: in place for a person's pick, in one UI closure
+    // for an automated call, whose reply then says what the pick showed. It is given the action's arguments, {} for
+    // the tool's own action.
+    const auto given = [](const json& args) { return Mcp::person_form(args) ? json::object() : args; };
+    const CommandFn asks = ui_command(tool.key, tool.title, tool.group, Mcp::object_schema({}),
+                                      [person, given](const json& args) { return person(given(args)); })
+                               .run;
+    const bool checked = !person_form_behind_dialogs && tool.guard != GuardClass::Mutate;
+    tool.run = [key = tool.key, forms = std::move(forms), own_forms = std::move(own_forms), person = std::move(person), given, asks,
+                checked, silent = std::move(tool.run)](const json& args, ToolContext& ctx) {
+        const bool own = std::find(own_forms.begin(), own_forms.end(), given(args)) != own_forms.end();
+        // A person's pick of an action whose menu item is the tool's own function, or of an action that collects a value,
+        // runs that function in place, as a menu item does: no job.
+        if (ctx.person() && (own || action_with_input(forms, args) != nullptr))
+            return asks(args, ctx);
+        if (own || !Mcp::person_form(forms, args))
+            return silent(args, ctx);
+        if (!checked || ctx.person())
+            return asks(args, ctx);
+        // An agent's call of a tool whose guard lets it run behind dialogs: the person's form opens what a pick
+        // opens, so it is refused while a modal dialog is open or another call's nested loop runs, in the UI
+        // closure that runs it.
+        Mcp::UiInvoker& ui = ctx.runtime().ui();
+        return ui_command(key, {}, {}, Mcp::object_schema({}), [&person, &ui, &given](const json& action_args) {
+                   ui.require_mutate();
+                   return person(given(action_args));
+               }).run(args, ctx);
+    };
+    return tool;
+}
+
+ToolResult NativeCommands::from_run_result(const std::string& key, const AppActionRunResult& result)
+{
+    // An operation's refusal is worded once, in English here as in a tool's reply.
+    const std::string message = result.refusal ? result.refusal->english() : into_u8(result.message);
+    // A command that did nothing (no selection, no objects) fails here, though the Speed Dial shows it as
+    // information.
+    if (result.level == AppActionRunResult::Level::Error || result.level == AppActionRunResult::Level::Busy || !result.done) {
+        json details;
+        if (result.refusal) {
+            details = {{"code", result.refusal->code}};
+            if (!result.refusal->names.empty())
+                details["names"] = result.refusal->names;
+            // The message is the person's; the hint is what an agent's call does instead.
+            if (std::string hint = Mcp::refusal_hint(*result.refusal); !hint.empty())
+                details["hint"] = std::move(hint);
+        }
+        return ToolResult::error(message.empty() ? "The action failed" : message, std::move(details));
+    }
+    json out{{"ran", key}, {"level", level_name(result.level)}};
+    if (!message.empty())
+        out["message"] = message;
+    if (!result.reply.empty())
+        if (json reply = json::parse(result.reply, nullptr, /*allow_exceptions=*/false); reply.is_object())
+            out.update(reply);
+    return ToolResult::ok(std::move(out));
+}
+
+AppActionRunResult NativeCommands::run(const std::string& key, const json& args)
+{
+    if (wxGetApp().is_closing())
         return {};
-    for (const NativeCommand& c : catalog())
-        if (c.key == key)
-            return c.runner(param);
-    return {AppActionRunResult::Level::Info, _L("Unknown command.")};
+    const NativeCommand* command = find(key);
+    if (command == nullptr)
+        return {AppActionRunResult::Level::Info, _L("Unknown command.")};
+    return run(*command, args);
+}
+
+AppActionRunResult NativeCommands::run(const NativeCommand& command, const json& args)
+{
+    const auto failed = [](const std::string& why) { return AppActionRunResult{AppActionRunResult::Level::Error, from_u8(why), false}; };
+    json       checked = args;
+    if (const std::string err = Mcp::argument_error(command, checked); !err.empty())
+        return failed(err);
+    Mcp::PersonContext person;
+    try {
+        const ToolResult reply = command.run(checked, person);
+        if (reply.notice)
+            return *reply.notice;
+        if (reply.is_error)
+            return failed(reply.message);
+        return {AppActionRunResult::Level::Succeeded};
+    } catch (const ToolFailure& failure) {
+        return failed(failure.what());
+    } catch (const std::exception& e) {
+        // The log names the command, which the application's handler does not know.
+        BOOST_LOG_TRIVIAL(error) << "The command " << command.key << " threw: " << e.what();
+        throw;
+    }
 }
 
 void NativeCommands::notify_result(const AppActionRunResult& result)
@@ -1680,10 +1442,19 @@ void NativeCommands::notify_result(const AppActionRunResult& result)
                                                                       into_u8(result.message));
 }
 
+AppActionRunResult NativeCommands::project_save_result(int answer)
+{
+    if (answer == wxID_YES)
+        return AppActionRunResult{AppActionRunResult::Level::Succeeded};
+    AppActionRunResult not_saved{AppActionRunResult::Level::Info, {}, false};
+    not_saved.refusal = std::make_shared<const Ops::Refusal>(Ops::project_not_saved());
+    return not_saved;
+}
+
 bool NativeCommands::recording_active()
 {
-    Mcp::McpService* service = wxGetApp().mcp_service();
-    return service != nullptr && service->started() && service->recorder().active();
+    Mcp::AutomationRuntime* runtime = wxGetApp().automation_if_started();
+    return runtime != nullptr && runtime->recorder().active();
 }
 
 }} // namespace Slic3r::GUI

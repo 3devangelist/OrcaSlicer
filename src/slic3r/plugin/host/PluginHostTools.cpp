@@ -2,10 +2,14 @@
 
 #include "PluginHostBindings.hpp"
 
+#include <slic3r/GUI/CommandCatalog.hpp>
+#include <slic3r/GUI/Mcp/McpReplay.hpp>
+#include <slic3r/GUI/NativeCommands.hpp>
 #include <slic3r/plugin/PluginAuditManager.hpp>
 #include <slic3r/plugin/PluginJsonPy.hpp>
 #include <slic3r/plugin/PythonRunScope.hpp>
 
+#include <nlohmann/json.hpp>
 #include <pybind11/eval.h>
 #include <pybind11/gil.h>
 #include <pybind11/pybind11.h>
@@ -19,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace Slic3r {
 
@@ -47,6 +52,35 @@ class ToolError(Exception):
         super().__init__(message)
         self.details = details
 )PY";
+
+// Raises orca.host.tools.ToolError with `message` and `details`.
+[[noreturn]] void raise_tool_error(py::module_& tools, const std::string& message, const json& details)
+{
+    py::object error = tools.attr("ToolError")(message, json_to_py(details));
+    PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(error.ptr())), error.ptr());
+    throw py::error_already_set();
+}
+
+// What orca.host.tools.list() gives: the process catalog's commands in the order they were added, then those its
+// sources hold now.
+json list_commands()
+{
+    const GUI::CommandCatalog& catalog = GUI::NativeCommands::instance();
+    json                       out     = json::array();
+    const auto add = [&out](const GUI::NativeCommand& c) {
+        out.push_back({{"name", c.key},
+                       {"title", c.title},
+                       {"group", c.group},
+                       {"description", c.description},
+                       {"read_only", c.read_only},
+                       {"listed", c.listed}});
+    };
+    for (const GUI::NativeCommand& c : catalog.commands())
+        add(c);
+    for (const std::shared_ptr<const GUI::NativeCommand>& c : catalog.source_commands())
+        add(*c);
+    return out;
+}
 
 json call_tool(py::module_& tools, const std::string& name, const py::object& args)
 {
@@ -86,9 +120,7 @@ json call_tool(py::module_& tools, const std::string& name, const py::object& ar
         py::gil_scoped_release release;
         return caller(identity, name, arguments);
     } catch (const ToolCallError& e) {
-        py::object error = tools.attr("ToolError")(e.what(), json_to_py(e.details));
-        PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(error.ptr())), error.ptr());
-        throw py::error_already_set();
+        raise_tool_error(tools, e.what(), e.details);
     }
 }
 
@@ -117,7 +149,8 @@ namespace host_bindings {
 void register_tools(py::module_& host)
 {
     py::module_ tools = host.def_submodule("tools", "Calls the MCP tools from Python: the same tools, arguments and results "
-                                                    "an agent gets, with each tool's guards, admission and undo.");
+                                                    "an agent gets, with each tool's guards, admission and undo; list() and "
+                                                    "describe() say what there is to call.");
     py::exec(kToolErrorSource, tools.attr("__dict__"));
 
     tools.def(
@@ -126,23 +159,77 @@ void register_tools(py::module_& host)
         py::arg("name"), py::arg("args") = py::none(),
         "Call the MCP tool `name` with `args` (a dict) and return its result as a dict. A call that outlives its "
         "reply budget returns {status: \"running\" | \"blocked_by_dialog\", job}, as it does for an agent; follow it "
-        "with call(\"wait\", {\"for\": \"job\", \"job\": ...}). An error result raises ToolError, whose details "
+        "with call(\"app_wait\", {\"for\": \"job\", \"job\": ...}). An error result raises ToolError, whose details "
         "hold the result's data. A person's or an agent's script calls tools from its own code and from the threads and "
-        "pool tasks it starts, while its run lasts, but not from its window callbacks; a plugin needs the tools "
-        "permission and calls from a Script worker, never the UI thread.");
+        "pool tasks it starts, while its run lasts, but not from its window callbacks; a plugin calls from a "
+        "Script worker, never the UI thread, and only with the tools permission or full access: without it a call "
+        "raises ToolError with details[\"code\"] == \"tools_not_allowed\" and asks the person, unless the plugin's "
+        "install state exists but cannot be read, and a Yes lets the plugin's next call through.");
+    // Static, as pybind keeps a docstring by its pointer; it names the format version this build reads.
+    static const std::string run_replay_doc =
+        std::string("Run a replay ({\"orca_replay_version\": \"") + GUI::Mcp::REPLAY_VERSION +
+        "\", \"steps\": [...]}) as the replay_run tool does, and return its result. "
+        "`replay` is the replay as a dict or as its JSON text, which may hold comments as a replay file does; "
+        "`vars` override the replay's vars. For a replay file, call(\"replay_run\", {\"path\": ...}).";
     tools.def(
-        "run_script",
-        [tools](const py::object& script, const py::object& vars) mutable {
+        "run_replay",
+        [tools](const py::object& replay, const py::object& vars) mutable {
             py::dict args;
-            args["script"] = script;
+            args["replay"] = replay;
             if (!vars.is_none())
                 args["vars"] = vars;
-            return json_to_py(call_tool(tools, "run_script", args));
+            return json_to_py(call_tool(tools, "replay_run", args));
         },
-        py::arg("script"), py::arg("vars") = py::none(),
-        "Run a script of tool calls ({orca_script: 1, steps: [...]}) as run_script does, and return its result. "
-        "`script` is the script as a dict or as its JSON text, which may hold comments as a script file does; "
-        "`vars` override the script's vars. For a script file, call(\"run_script\", {\"path\": ...}).");
+        py::arg("replay"), py::arg("vars") = py::none(),
+        run_replay_doc.c_str());
+    // Both only read the catalog, which is sealed and read on any thread, so neither needs a run or a plugin. They read
+    // it without the GIL, as call() waits without it; no thread holds the plugin operations' lock while it waits for the GIL.
+    tools.def(
+        "list",
+        [] {
+            json commands;
+            {
+                py::gil_scoped_release release;
+                commands = list_commands();
+            }
+            return json_to_py(commands);
+        },
+        "Every command call() reaches, as a list of {name, title, group, description, read_only, listed}: the app's "
+        "commands and the Design tab's (with the CAD feature on), in the order the app adds them, then the operations the "
+        "loaded plugins offer (plugin.<plugin>.<name>). group is the heading of the command's place, the one its name "
+        "starts with (Objects for object_mirror, Plates for plate_slice) but for window_screenshot and "
+        "window_save_screenshot, which are under Recordings, replays and scripts; Design for a Design tab command and "
+        "Plugins for an operation. title and description are in English; listed says whether an agent's tool list shows "
+        "it, read_only that it changes nothing. Any thread.");
+    tools.def(
+        "describe",
+        [tools](const std::string& name) mutable {
+            json        entry;
+            std::string unknown; // the error for a name the catalog does not hold
+            std::string code;
+            json        close;
+            {
+                py::gil_scoped_release     release;
+                const GUI::CommandCatalog& catalog = GUI::NativeCommands::instance();
+                if (const std::shared_ptr<const GUI::NativeCommand> command = catalog.lookup(name)) {
+                    entry = GUI::command_reference(*command);
+                } else {
+                    unknown = catalog.unknown_command(name);
+                    code    = catalog.unknown_command_code(name);
+                    close   = catalog.similar(name);
+                }
+            }
+            if (!unknown.empty())
+                raise_tool_error(tools, unknown, {{"code", code}, {"did_you_mean", close}});
+            return json_to_py(entry);
+        },
+        py::arg("name"),
+        "The command `name` as a dict: key, title, group (as list() gives it), description, input_schema (the JSON "
+        "Schema of its arguments), examples when it has some ([{title, calls: [{tool, args}]}]), listed, has_own_action "
+        "(it has an action of its own in the Speed Dial), actions when it has some (the Speed Dial's actions that run it "
+        "with their args), the access labels read_only, destructive, idempotent and open_world, guard "
+        "(inspect, recover or mutate: what it may do behind a dialog), completion and operations. An unknown name "
+        "raises ToolError, whose details hold did_you_mean, the closest names. Any thread.");
 }
 
 } // namespace host_bindings

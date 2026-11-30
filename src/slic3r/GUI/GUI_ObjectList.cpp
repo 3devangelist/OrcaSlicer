@@ -96,7 +96,8 @@
 #include <wx/headerctrl.h>
 #include <wx/window.h>
 
-#include "slic3r/Utils/FixModelByCgal.hpp"
+#include "Operations/ObjectOps.hpp"
+#include "Operations/Outcome.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Orient.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -106,9 +107,11 @@
 #include <wx/renderer.h>
 #endif /* __WXMSW__ */
 #include "Gizmos/GLGizmoScale.hpp"
+#include "Gizmos/GLGizmoPaintedModifier.hpp"
 #include "Gizmos/GLGizmosManager.hpp"
 
 #include "libslic3r/TriangleMeshDeal.hpp"
+#include "libslic3r/TriangleSelector.hpp"
 #include "MultiPrinter/PlatePresets.hpp" // [multi-printer]
 
 class wxMenu;
@@ -480,6 +483,7 @@ void ObjectList::create_objects_ctrl()
     bmp_choice_renderer->set_has_default_extruder([this, get_filament_context_item]() {
         const wxDataViewItem item = get_filament_context_item();
         return m_objects_model->GetVolumeType(item) == ModelVolumeType::PARAMETER_MODIFIER ||
+               m_objects_model->GetVolumeType(item) == ModelVolumeType::PAINTED_MODIFIER ||
                m_objects_model->GetItemType(item) == itLayer;
     });
     AppendColumn(new wxDataViewColumn(_L("Fila."), bmp_choice_renderer,
@@ -782,10 +786,23 @@ void ObjectList::update_filament_values_for_items(const size_t filaments_count)
         }
         m_objects_model->SetExtruder(extruder, item);
 
-        static const char *keys[] = {"support_filament", "support_interface_filament"};
+        static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament_id"};
         for (auto key : keys)
             if (object->config.has(key) && object->config.opt_int(key) > filaments_count)
                 object->config.erase(key);
+
+        if (const auto layer_root = m_objects_model->GetLayerRootItem(item)) {
+            wxDataViewItemArray layer_items;
+            m_objects_model->GetChildren(layer_root, layer_items);
+            for (const auto &layer_item : layer_items) {
+                const auto range = object->layer_config_ranges.find(m_objects_model->GetLayerRangeByItem(layer_item));
+                if (range == object->layer_config_ranges.end() || !range->second.has("extruder"))
+                    continue;
+                const int slot = range->second.extruder();
+                if (slot != m_objects_model->GetExtruderNumber(layer_item))
+                    m_objects_model->SetExtruder(slot == 0 ? _L("default") : wxString::Format("%d", slot), layer_item);
+            }
+        }
 
         if (object->volumes.size() > 1) {
             for (size_t id = 0; id < object->volumes.size(); id++) {
@@ -841,7 +858,7 @@ void ObjectList::update_filament_values_for_items_when_delete_filament(const siz
         }
         m_objects_model->SetExtruder(extruder, item);
 
-        static const char *keys[] = {"support_filament", "support_interface_filament"};
+        static const char *keys[] = {"support_filament", "support_interface_filament", "brim_filament_id"};
         for (auto key : keys) {
             if (object->config.has(key)) {
                 if(object->config.opt_int(key) == filament_id + 1)
@@ -965,7 +982,7 @@ void ObjectList::update_name_for_items()
     wxGetApp().plater()->update();
 }
 
-void ObjectList::object_config_options_changed(const ObjectVolumeID& ov_id)
+void ObjectList::object_config_options_changed(const ObjectVolumeID& ov_id, const t_layer_height_range* range)
 {
     if (ov_id.object == nullptr)
         return;
@@ -973,6 +990,15 @@ void ObjectList::object_config_options_changed(const ObjectVolumeID& ov_id)
     ModelObjectPtrs& objects = wxGetApp().model().objects;
     ModelObject* mo = ov_id.object;
     ModelVolume* mv = ov_id.volume;
+
+    if (range != nullptr) {
+        // A height range's row, as a change in the range's panel marks it (TabPrintLayer::notify_changed()).
+        const auto config = mo->layer_config_ranges.find(*range);
+        const auto obj    = std::find(objects.begin(), objects.end(), mo);
+        if (config != mo->layer_config_ranges.end() && obj != objects.end())
+            add_settings_item(m_objects_model->GetItemByLayerRange(int(obj - objects.begin()), *range), &config->second.get());
+        return;
+    }
 
     wxDataViewItem obj_item = m_objects_model->GetObjectItem(mo);
     if (mv != nullptr) {
@@ -1693,7 +1719,8 @@ void ObjectList::show_context_menu(const bool evt_context_menu)
                     return;
                 const ModelVolume *volume = object(obj_idx)->volumes[vol_idx];
 
-                menu = volume->is_text() ? plater->text_part_menu() :
+                menu = volume->is_painted_modifier() ? plater->painted_modifier_menu() :
+                       volume->is_text() ? plater->text_part_menu() :
 			volume->is_svg() ? plater->svg_part_menu() : // ORCA fixes missing "Edit SVG" item for Add/Negative/Modifier SVG objects in object list
                     plater->part_menu();
             }
@@ -1893,6 +1920,11 @@ bool ObjectList::dispatch_shortcut(Shortcut shortcut)
     case Shortcut::RemoveInstance:  decrease_instances(); break;
     case Shortcut::TogglePrintable: toggle_printable_state(); break;
     case Shortcut::ToggleAutoDrop:  toggle_auto_drop(); break;
+    case Shortcut::ReloadFromDisk:
+        // An open gizmo keeps references to the meshes a reload replaces.
+        if (!wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager().is_running() && wxGetApp().plater()->can_reload_from_disk())
+            wxGetApp().plater()->reload_from_disk();
+        break;
     default: return false;
     }
     return true;
@@ -2006,6 +2038,11 @@ bool ObjectList::can_drop(const wxDataViewItem& item, int& src_obj_id, int& src_
         if (dragged_item_v_type == item_v_type && dragged_item_v_type != ModelVolumeType::MODEL_PART)
             return true;
 
+        // Mesh and painted modifiers share one group: their order in the list is their priority.
+        auto is_region_modifier = [](ModelVolumeType t) { return t == ModelVolumeType::PARAMETER_MODIFIER || t == ModelVolumeType::PAINTED_MODIFIER; };
+        if (is_region_modifier(dragged_item_v_type) && is_region_modifier(item_v_type))
+            return true;
+
         // Use tree item types: hidden cut connectors make tree indices differ from volumes indices.
         if (is_precise_seam(dragged_item_v_type) && is_precise_seam(item_v_type))
             // Allow reordering only within the strong or weak modifier group.
@@ -2067,33 +2104,7 @@ void ObjectList::OnDrop(wxDataViewEvent &event)
     take_snapshot(_u8L("Object order changed"));
 
     if(m_dragged_data.type() & itObject){
-        int delta = dest_obj_id < src_obj_id ? -1 : 1;
-        PartPlateList& partplate_list = wxGetApp().plater()->get_partplate_list();
-        /*int cnt = 0, cur_id = src_obj_id, next_id, total = abs(src_obj_id - dest_obj_id);
-        //for (cur_id = src_obj_id; cnt < total; id += delta, cnt++)
-        next_id = src_obj_id + delta;
-        while (cnt < total)
-        {
-            int cur_plate = partplate_list.find_instance(next_id, 0);
-            if (cur_plate != src_plate) {
-                cnt ++;
-                next_id += delta;
-                continue;
-            }
-            std::swap((*m_objects)[cur_id], (*m_objects)[next_id]);
-            cur_id = next_id;
-            cnt ++;
-            next_id += delta;
-        }*/
-
-        int cnt = 0;
-        for (int id = src_obj_id; cnt < abs(src_obj_id - dest_obj_id); id += delta, cnt++)
-            std::swap((*m_objects)[id], (*m_objects)[id + delta]);
-
-        select_item(m_objects_model->ReorganizeObjects(src_obj_id, dest_obj_id));
-
-        partplate_list.reload_all_objects(false, src_plate);
-        changed_object(src_obj_id);
+        move_object(src_obj_id, dest_obj_id, src_plate);
     }
     else if (m_dragged_data.type() & itVolume) {
         int from_volume_id = m_dragged_data.sub_obj_idx();
@@ -2568,6 +2579,14 @@ std::vector<const char*> primitive_size_names(const std::string& type_name)
     return {};
 }
 
+// A dimension a primitive can have.
+static bool is_primitive_dimension(double value) { return std::isfinite(value) && value > 0.; }
+
+bool is_primitive_size(const std::string& type_name, const std::vector<double>& size)
+{
+    return size.size() == primitive_size_names(type_name).size() && std::all_of(size.begin(), size.end(), is_primitive_dimension);
+}
+
 // The dimensions the size dialog asks for, filled with the default size of the primitive.
 static std::vector<PrimitiveSizeDialog::Field> primitive_size_fields(const std::string& type_name)
 {
@@ -2590,29 +2609,26 @@ static void apply_saved_primitive_size(std::vector<PrimitiveSizeDialog::Field>& 
 {
     std::vector<std::string> tokens;
     boost::split(tokens, saved, boost::is_space(), boost::token_compress_on);
-    if (tokens.size() != fields.size())
-        return;
     std::vector<double> values;
-    for (const std::string& token : tokens) {
-        const double value = string_to_double_decimal_point(token);
-        if (!std::isfinite(value) || value <= 0.)
-            return;
-        values.push_back(value);
-    }
+    for (const std::string& token : tokens)
+        values.push_back(string_to_double_decimal_point(token));
+    if (values.size() != fields.size() || !std::all_of(values.begin(), values.end(), is_primitive_dimension))
+        return;
     for (size_t i = 0; i < fields.size(); ++i)
         fields[i].value = values[i];
 }
 
-// The size given, when it has a value per field. Otherwise interactive starts from the size the user saved and asks
-// for the size unless the user turned the dialog off, and a call that is not interactive gets the built-in default
-// size. nullopt when the user cancels or the given size has the wrong number of values.
-static std::optional<std::vector<double>> primitive_size(const std::string& type_name, bool interactive, const std::vector<double>& given)
+// The size given, when it has a value per field. Otherwise Prompts::Ask starts from the size the user saved and asks
+// for the size unless the user turned the dialog off, and Prompts::Skip gets the built-in default size. nullopt when
+// the user cancels or the given size is not one for the shape (is_primitive_size()).
+static std::optional<std::vector<double>> primitive_size(const std::string& type_name, Ops::Prompts prompts,
+                                                         const std::vector<double>& given)
 {
     std::vector<PrimitiveSizeDialog::Field> fields = primitive_size_fields(type_name);
     if (!given.empty())
-        return given.size() == fields.size() ? std::optional(given) : std::nullopt;
+        return is_primitive_size(type_name, given) ? std::optional(given) : std::nullopt;
     AppConfig* app_config = wxGetApp().app_config;
-    if (interactive && !fields.empty()) {
+    if (prompts == Ops::Prompts::Ask && !fields.empty()) {
         apply_saved_primitive_size(fields, app_config->get("primitive_size", type_name));
         if (app_config->get_bool("enable_primitive_size_dialog")) {
             PrimitiveSizeDialog dlg(wxGetApp().mainframe, _L(type_name), fields);
@@ -2668,14 +2684,16 @@ static TriangleMesh create_mesh(const std::string& type_name, const std::vector<
     return mesh;
 }
 
-void ObjectList::load_generic_subobject(const std::string& type_name, const ModelVolumeType type, bool interactive,
+void ObjectList::load_generic_subobject(const std::string& type_name, const ModelVolumeType type, Ops::Prompts prompts,
                                         const std::vector<double>& given_size)
 {
     // BBS: single snapshot
     Plater::SingleSnapshot single(wxGetApp().plater());
 
     if (type == ModelVolumeType::INVALID) {
-        load_shape_object(type_name, interactive, given_size);
+        // Add Primitive adds nothing while an object is selected on the 3D scene.
+        if (can_add_shape_object())
+            load_shape_object(type_name, prompts, given_size);
         return;
     }
 
@@ -2694,7 +2712,7 @@ void ObjectList::load_generic_subobject(const std::string& type_name, const Mode
     if (instance_idx == -1)
         return;
 
-    const std::optional<std::vector<double>> size = primitive_size(type_name, interactive, given_size);
+    const std::optional<std::vector<double>> size = primitive_size(type_name, prompts, given_size);
     if (!size)
         return;
 
@@ -2762,7 +2780,7 @@ void ObjectList::load_generic_subobject(const std::string& type_name, const Mode
     wxGetApp().params_panel()->switch_to_object(true);
 
     //Show Dialog
-    if (interactive && wxGetApp().app_config->get("do_not_show_modifer_tips").empty()) {
+    if (prompts == Ops::Prompts::Ask && wxGetApp().app_config->get("do_not_show_modifer_tips").empty()) {
         TipsDialog dlg(wxGetApp().mainframe, _L("Add Modifier"), _L("Switch to per-object setting mode to edit modifier settings."), "do_not_show_modifer_tips");
         dlg.ShowModal();
     }
@@ -2784,17 +2802,13 @@ bool ObjectList::can_add_shape_object() const
     return wxGetApp().plater()->canvas3D()->get_selection().get_object_idx() == -1;
 }
 
-void ObjectList::load_shape_object(const std::string &type_name, bool interactive, const std::vector<double>& given_size)
+void ObjectList::load_shape_object(const std::string &type_name, Ops::Prompts prompts, const std::vector<double>& given_size)
 {
-    // Add nothing while an object is selected on the 3D scene.
-    if (!can_add_shape_object())
-        return;
-
     const int obj_idx = m_objects->size();
     if (obj_idx < 0)
         return;
 
-    const std::optional<std::vector<double>> size = primitive_size(type_name, interactive, given_size);
+    const std::optional<std::vector<double>> size = primitive_size(type_name, prompts, given_size);
     if (!size)
         return;
 
@@ -2862,9 +2876,8 @@ void ObjectList::load_mesh_object(const std::vector<std::pair<const TriangleMesh
 
     new_object->ensure_on_bed();
 
-    //BBS init assmeble transformation
-    Geometry::Transformation t = new_object->instances[0]->get_transformation();
-    new_object->instances[0]->set_assemble_transformation(t);
+    // Its pose on the plate would put it far from the other objects in the assembly view.
+    model.set_assembly_pos(new_object);
 
     object_idxs.push_back(model.objects.size() - 1);
 #ifdef _DEBUG
@@ -3097,6 +3110,12 @@ bool ObjectList::del_subobject_from_object(const int obj_idx, const int idx, con
 
         take_snapshot(_u8L("Delete part"));
 
+        if (volume->is_model_part())
+            for (int pm_idx = int(object->volumes.size()) - 1; pm_idx > idx; --pm_idx)
+                if (const ModelVolume *pm = object->volumes[pm_idx]; pm->is_painted_modifier() && object->painted_modifier_host(*pm) == volume) {
+                    m_objects_model->Delete(m_objects_model->GetItemByVolumeId(obj_idx, m_objects_model->get_real_volume_index_in_ui(obj_idx, pm_idx)));
+                    object->delete_volume(pm_idx);
+                }
         object->delete_volume(idx);
 
         if (object->volumes.size() == 1) {
@@ -3149,6 +3168,18 @@ void ObjectList::split()
     if (!item || obj_idx < 0)
         return;
 
+    ModelVolume* volume = nullptr;
+    if (!(*m_objects)[obj_idx]->hides_imported_parts() && !get_volume_by_item(item, volume))
+        return;
+    // The object's row stands for its one part.
+    const ModelVolumePtrs& volumes = (*m_objects)[obj_idx]->volumes;
+    const ItemType         type    = m_objects_model->GetItemType(item);
+    split(obj_idx, volume == nullptr || type != itVolume ? -1 : int(std::find(volumes.begin(), volumes.end(), volume) - volumes.begin()),
+          type == itObject);
+}
+
+void ObjectList::split(int obj_idx, int volume_idx, bool expand)
+{
     ModelObject* imported = (*m_objects)[obj_idx];
     if (imported->hides_imported_parts()) {
         // Reveal the original CAD bodies, including their names and exact transforms.
@@ -3159,8 +3190,9 @@ void ObjectList::split()
         return;
     }
 
-    ModelVolume* volume;
-    if (!get_volume_by_item(item, volume)) return;
+    if (volume_idx < 0 && imported->volumes.size() != 1)
+        return;
+    ModelVolume* volume = imported->volumes[volume_idx < 0 ? 0 : std::size_t(volume_idx)];
     DynamicPrintConfig&	config = printer_config();
     // BBS
     const ConfigOptionStrings* filament_colors = config.option<ConfigOptionStrings>("filament_colour", false);
@@ -3178,11 +3210,8 @@ void ObjectList::split()
 
     auto model_object = (*m_objects)[obj_idx];
 
-    auto parent = m_objects_model->GetObject(item);
-    if (parent)
-        m_objects_model->DeleteVolumeChildren(parent);
-    else
-        parent = item;
+    wxDataViewItem parent = m_objects_model->GetItemById(obj_idx);
+    m_objects_model->DeleteVolumeChildren(parent);
 
     for (const ModelVolume* volume : model_object->volumes) {
         const wxDataViewItem& vol_item = m_objects_model->AddVolumeChild(parent, from_u8(volume->name),
@@ -3198,7 +3227,7 @@ void ObjectList::split()
 
     model_object->input_file.clear();
 
-    if (parent == item)
+    if (expand)
         Expand(parent);
 
     changed_object(obj_idx);
@@ -3209,11 +3238,19 @@ void ObjectList::split()
     update_info_items(obj_idx);
 }
 
-void ObjectList::merge(bool to_multipart_object)
+void ObjectList::merge(bool to_multipart_object, const wxDataViewItemArray& items)
 {
     wxBusyCursor wait;
     // merge selected objects to the multipart object
     if (to_multipart_object) {
+        // The rows given are selected first: the instances are split off into objects of their own, and the merged
+        // objects removed, as the selected rows.
+        if (!items.IsEmpty()) {
+            m_prevent_list_events = true;
+            UnselectAll();
+            SetSelections(items);
+            m_prevent_list_events = false;
+        }
         auto get_object_idxs = [this](std::vector<int>& obj_idxs, wxDataViewItemArray& sels)
         {
             // check selections and split instances to the separated objects...
@@ -3419,9 +3456,12 @@ void ObjectList::merge(bool to_multipart_object)
         new_object->center_around_origin();
         new_object->translate_instances(-new_object->origin_translation);
         new_object->origin_translation = Vec3d::Zero();
-        //BBS init asssmble transformation
         Geometry::Transformation new_object_trsf = new_object->instances[0]->get_transformation();
-        new_object->instances[0]->set_assemble_transformation(new_object_trsf);
+        // Place it beside the objects that remain in the assembly view; the merged ones are removed below.
+        std::vector<const ModelObject*> merged_objects;
+        for (int obj_idx : obj_idxs)
+            merged_objects.push_back((*m_objects)[obj_idx]);
+        model->set_assembly_pos(new_object, merged_objects);
 
         const Transform3d& new_object_inverse_matrix = new_object_trsf.get_matrix().inverse();
         for (auto& p : new_object->brim_points) {
@@ -4052,6 +4092,8 @@ void ObjectList::part_selection_changed()
 
                     const ModelVolume *volume = (*m_objects)[obj_idx]->volumes[volume_id];
                     enable_manipulation       = !((*m_objects)[obj_idx]->is_cut() && (volume->is_cut_connector() || volume->is_model_part()));
+                    if (volume->is_painted_modifier() && GetSelectedItemsCount() == 1)
+                        open_painted_modifier_tool(*volume);
                 }
                 else if (type & itInstance) {
                     og_name = _L("Instance manipulation");
@@ -4423,7 +4465,8 @@ void ObjectList::add_object_to_list(size_t obj_idx, bool call_selection_changed,
     //BBS start add obj_idx for debug
     PartPlateList& list = wxGetApp().plater()->get_partplate_list();
     if (notify_partplate) {
-        list.notify_instance_update(obj_idx, 0, true);
+        for (size_t i = 0; i < model_object->instances.size(); ++i)
+            list.notify_instance_update(obj_idx, i, true);
     }
     //int plate_idx = list.find_instance_belongs(obj_idx, 0);
     //std::string item_name_str = (boost::format("[P%1%][O%2%]%3%") % plate_idx % std::to_string(obj_idx) % model_object->name).str();
@@ -5171,6 +5214,11 @@ void ObjectList::update_selections()
     if ( ( m_selection_mode & (smSettings|smLayer|smLayerRoot|smVolume) ) == 0)
         m_selection_mode = smInstance;
 
+    // The scene shows the instance of a selected painted modifier.
+    if (GetSelectedItemsCount() == 1 && is_painted_modifier_item(GetSelection()) && selection.is_single_full_instance() &&
+        m_objects_model->GetObjectIdByItem(GetSelection()) == selection.get_object_idx())
+        return;
+
     // We doesn't update selection if itSettings | itLayerRoot | itLayer Item for the current object/part is selected
     if (GetSelectedItemsCount() == 1 && m_objects_model->GetItemType(GetSelection()) & (itSettings | itLayerRoot | itLayer))
     {
@@ -5385,7 +5433,14 @@ void ObjectList::update_selections_on_canvas()
         const ItemType& type = m_objects_model->GetItemType(item);
         const int obj_idx = m_objects_model->GetObjectIdByItem(item);
 
-        if (type == itVolume) {
+        if (type == itVolume && is_painted_modifier_item(item)) {
+            // A painted modifier has no geometry in the scene: select its instance, so that its paint tool may be opened.
+            mode         = Selection::Instance;
+            int inst_idx = selection.get_object_idx() == obj_idx && selection.get_instance_idx() != -1 ? selection.get_instance_idx() : 0;
+            std::vector<unsigned int> idxs = selection.get_volume_idxs_from_instance(obj_idx, inst_idx);
+            volume_idxs.insert(volume_idxs.end(), idxs.begin(), idxs.end());
+        }
+        else if (type == itVolume) {
             int vol_idx = m_objects_model->GetVolumeIdByItem(item);
             vol_idx                        = m_objects_model->get_real_volume_index_in_3d(obj_idx,vol_idx);
             std::vector<unsigned int> idxs = selection.get_volume_idxs_from_volume(obj_idx, std::max(instance_idx, 0), vol_idx);
@@ -5816,6 +5871,60 @@ bool ObjectList::fix_cut_selection(wxDataViewItemArray &sels)
     return false;
 }
 
+bool ObjectList::is_painted_modifier_item(const wxDataViewItem &item) const
+{
+    if (!item || m_objects_model->GetItemType(item) != itVolume)
+        return false;
+    const int obj_idx = m_objects_model->GetObjectIdByItem(item);
+    const int vol_idx = m_objects_model->get_real_volume_index_in_3d(obj_idx, m_objects_model->GetVolumeIdByItem(item));
+    return obj_idx >= 0 && obj_idx < int(m_objects->size()) && vol_idx >= 0 && vol_idx < int((*m_objects)[obj_idx]->volumes.size()) &&
+           (*m_objects)[obj_idx]->volumes[vol_idx]->is_painted_modifier();
+}
+
+ModelVolume *ObjectList::add_painted_modifier(int obj_idx, const ModelVolume &host, const TriangleSelector *paint)
+{
+    ModelObject &model_object = *(*m_objects)[obj_idx];
+    int          count        = 1;
+    for (const ModelVolume *v : model_object.volumes)
+        count += v->is_painted_modifier();
+    ModelVolume *painted_modifier = model_object.add_painted_modifier(host);
+    painted_modifier->name        = into_u8(format_wxstr(_L("Painted modifier %1%"), count));
+    if (paint != nullptr)
+        painted_modifier->painted_modifier_facets.set(*paint);
+    reorder_volumes_and_get_selection(obj_idx);
+    changed_object(obj_idx);
+    return painted_modifier;
+}
+
+void ObjectList::open_painted_modifier_tool(const ModelVolume &painted_modifier)
+{
+    GLGizmosManager &gizmos_mgr = wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager();
+    if (auto *gizmo = dynamic_cast<GLGizmoPaintedModifier *>(gizmos_mgr.get_gizmo(GLGizmosManager::EType::PaintedModifier)))
+        gizmo->set_target(&painted_modifier);
+    if (gizmos_mgr.get_current_type() != GLGizmosManager::EType::PaintedModifier)
+        gizmos_mgr.open_gizmo(GLGizmosManager::EType::PaintedModifier);
+}
+
+void ObjectList::add_painted_modifier()
+{
+    const int obj_idx = get_selected_obj_idx();
+    if (obj_idx < 0)
+        return;
+    ModelObject &model_object = *(*m_objects)[obj_idx];
+    // Paint on the selected part, or on the first part of the selected object.
+    const ModelVolume *host = get_selected_model_volume();
+    if (host == nullptr || ! host->is_model_part()) {
+        auto it = std::find_if(model_object.volumes.begin(), model_object.volumes.end(), [](const ModelVolume *v) { return v->is_model_part(); });
+        if (it == model_object.volumes.end())
+            return;
+        host = *it;
+    }
+    take_snapshot(_u8L("Add painted modifier"));
+    ModelVolume *painted_modifier = add_painted_modifier(obj_idx, *host);
+    select_item(ObjectVolumeID{&model_object, painted_modifier});
+    wxGetApp().params_panel()->switch_to_object(true);
+}
+
 ModelVolume* ObjectList::get_selected_model_volume()
 {
     wxDataViewItem item = GetSelection();
@@ -6082,25 +6191,32 @@ static void move_volume_to_end(ModelObject* obj, ModelVolume* volume)
     }
 }
 
-wxString ObjectList::set_volume_type(ModelVolumeType new_type, bool preserve_ps_subtype, bool show_errors)
+wxString ObjectList::set_volume_type(ModelVolumeType new_type, bool preserve_ps_subtype, Ops::Prompts prompts,
+                                     const std::vector<std::pair<int, int>>& parts)
 {
+    const bool show_errors = prompts == Ops::Prompts::Ask;
     struct VolumeSelection {
         int          object_idx;
         ModelVolume* volume;
     };
 
-    // --- Collect selected volumes from the object tree, falling back to the 3D canvas ---
+    // --- Collect the parts given, else the selected volumes from the object tree, falling back to the 3D canvas ---
     std::vector<VolumeSelection> volumes;
     auto add_volume = [&volumes](int obj_idx, ModelVolume* volume) {
-        if (volume == nullptr)
+        // A painted modifier has no shape of its own to keep as another type.
+        if (volume == nullptr || volume->is_painted_modifier())
             return;
         auto it = std::find_if(volumes.begin(), volumes.end(), [volume](const VolumeSelection& other) { return other.volume == volume; });
         if (it == volumes.end())
             volumes.push_back({ obj_idx, volume });
     };
 
+    for (const auto& [obj_idx, vol_idx] : parts)
+        add_volume(obj_idx, (*m_objects)[obj_idx]->volumes[vol_idx]);
+
     wxDataViewItemArray sels;
-    GetSelections(sels);
+    if (parts.empty())
+        GetSelections(sels);
     for (auto item : sels) {
         wxDataViewItem volume_item = item;
         ItemType       type        = m_objects_model->GetItemType(item);
@@ -6136,6 +6252,9 @@ wxString ObjectList::set_volume_type(ModelVolumeType new_type, bool preserve_ps_
         }
     };
 
+    // Parts given are what changes, painted modifiers aside, and the selection is not read.
+    if (volumes.empty() && !parts.empty())
+        return {};
     if (volumes.empty()) {
         collect_from_canvas(wxGetApp().plater()->canvas3D());
         if (volumes.empty()) {
@@ -6155,7 +6274,7 @@ wxString ObjectList::set_volume_type(ModelVolumeType new_type, bool preserve_ps_
     // Support entries in the old choice dialog; the UI-side guard for the current submenu lives
     // in MenuFactory::append_menu_item_change_type, see #13120).
     // The same rationale applies to any Precise Seam subtype.
-    // The menu never offers these types for such parts, so reaching this block from it (show_errors)
+    // The menu never offers these types for such parts, so reaching this block from it (Prompts::Ask)
     // means the UI guard has been bypassed and should be investigated. The Speed Dial's type
     // commands have no such guard and report the reason instead.
     if (new_type == ModelVolumeType::SUPPORT_BLOCKER || new_type == ModelVolumeType::SUPPORT_ENFORCER
@@ -6554,13 +6673,6 @@ void ObjectList::fix_through_cgal(const std::vector<int> &obj_idxs, const std::v
     if (obj_idxs.empty() || !wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::Undefined))
         return;
 
-    //          model_name
-    std::vector<std::string>                           succes_models;
-    //                   model_name     failing reason
-    std::vector<std::pair<std::string, std::string>>   failed_models;
-    size_t                                             unchanged_models = 0;
-    bool                                               painting_removed = false;
-
     std::vector<std::string> model_names;
 
     if (vol_idxs.empty()) {
@@ -6577,77 +6689,62 @@ void ObjectList::fix_through_cgal(const std::vector<int> &obj_idxs, const std::v
     }
 
     auto plater = wxGetApp().plater();
-    const bool keep_painting = GUI::wxGetApp().app_config->get_bool("keep_painting");
 
-    auto fix_and_update_progress = [&](const int obj_idx, const int vol_idx, int model_idx, ProgressDialog& progress_dlg)
-    {
-        ModelObject *mo = object(obj_idx);
-        if (!mo)
-            return false;
+    // The objects whole, or the parts of the first object, as Ops::fix_objects() repairs them in turn.
+    Ops::FixObjectsArgs repair;
+    if (vol_idxs.empty())
+        repair.targets.objects = obj_idxs;
+    else
+        for (int vol_idx : vol_idxs)
+            repair.targets.parts.emplace_back(obj_idxs.front(), vol_idx);
 
+    // Open a progress dialog.
+    ProgressDialog progress_dlg(_L("Repairing model object"), "", 100, find_toplevel_parent(plater),
+                                    wxPD_AUTO_HIDE | wxPD_APP_MODAL | wxPD_CAN_ABORT, true);
+    const auto shown = [&](std::size_t model_idx, int percent, const std::string& what) {
         const std::string& model_name = model_names[model_idx];
         wxString msg = _L("Repairing model object");
         if (model_names.size() == 1)
             msg += ": " + from_u8(model_name) + "\n";
         else if (model_names.size() > 10)
-            msg += ": " + from_u8(model_name) + wxString::Format(" (%d/%d)", model_idx + 1, int(model_names.size())) + "\n";
+            msg += ": " + from_u8(model_name) + wxString::Format(" (%d/%d)", int(model_idx) + 1, int(model_names.size())) + "\n";
         else {
             msg += ":\n";
-            for (int i = 0; i < int(model_names.size()); ++i)
+            for (std::size_t i = 0; i < model_names.size(); ++i)
                 msg += (i == model_idx ? " > " : "   ") + from_u8(model_names[i]) + "\n";
             msg += "\n";
         }
-
-        auto count_painted = [mo]() { return std::count_if(mo->volumes.begin(), mo->volumes.end(), [](const ModelVolume *mv) { return mv->is_any_painted(); }); };
-        const auto  painted_before = count_painted();
-        std::string res;
-        bool        modified = false;
-        if (!fix_model_with_cgal_gui(*mo, vol_idx, progress_dlg, msg, res, keep_painting, &modified))
+        // One percent short of the maximum, so that the dialog does not close itself.
+        if (!progress_dlg.Update(std::max(0, percent - 1), msg + from_u8(what)))
             return false;
-
-        if (modified) {
-            painting_removed = painting_removed || count_painted() < painted_before;
-            mo->ensure_on_bed();
-            plater->changed_mesh(obj_idx);
-            plater->get_partplate_list().notify_instance_update(obj_idx, 0);
-            plater->sidebar().obj_list()->update_plate_values_for_items();
-            update_item_error_icon(obj_idx, vol_idx);
-            update_info_items(obj_idx);
-        }
-
-        if (!res.empty())
-            failed_models.push_back({ model_name, res });
-        else if (modified)
-            succes_models.push_back(model_name);
-        else
-            ++unchanged_models;
+        progress_dlg.Fit();
         return true;
     };
-
-    Plater::TakeSnapshot snapshot(plater, _u8L("Repairing model object"));
-
-    // Open a progress dialog.
-    ProgressDialog progress_dlg(_L("Repairing model object"), "", 100, find_toplevel_parent(plater),
-                                    wxPD_AUTO_HIDE | wxPD_APP_MODAL | wxPD_CAN_ABORT, true);
-    int model_idx{ 0 };
-    if (vol_idxs.empty()) {
-        int vol_idx{ -1 };
-        for (int obj_idx : obj_idxs) {
-            if (!fix_and_update_progress(obj_idx, vol_idx, model_idx, progress_dlg))
-                break;
-            model_idx++;
-        }
-    }
-    else {
-        int obj_idx{ obj_idxs.front() };
-        for (int vol_idx : vol_idxs) {
-            if (!fix_and_update_progress(obj_idx, vol_idx, model_idx, progress_dlg))
-                break;
-            model_idx++;
-        }
-    }
+    // The gizmo check above is the operation's only refusal here.
+    const Ops::Outcome<Ops::FixedModels> fixed = Ops::fix_objects(repair, shown);
     // Close the progress dialog
     progress_dlg.Update(100, "");
+    if (!fixed)
+        return;
+
+    //          model_name
+    std::vector<std::string>                           succes_models;
+    //                   model_name     failing reason
+    std::vector<std::pair<std::string, std::string>>   failed_models;
+    size_t                                             unchanged_models = 0;
+    bool                                               painting_removed = false;
+    for (const Ops::FixedModel& model : fixed.value().models) {
+        // The notification tells the models whose repair ended; the one a Cancel stopped is left out of it.
+        if (model.cancelled)
+            continue;
+        painting_removed = painting_removed || model.painting_removed;
+        if (!model.failed.empty())
+            failed_models.push_back({ model.name, model.failed });
+        else if (model.changed)
+            succes_models.push_back(model.name);
+        else
+            ++unchanged_models;
+    }
 
     if (painting_removed)
         plater->notify_painting_removed();
@@ -7080,8 +7177,8 @@ void ObjectList::set_extruder_for_items(const wxDataViewItemArray& items, const 
             int vol_idx = m_objects_model->GetVolumeIdByItem(item);
             vol_idx     = m_objects_model->get_real_volume_index_in_3d(obj_idx, vol_idx);
             if ((obj_idx < m_objects->size()) && (obj_idx < (*m_objects)[obj_idx]->volumes.size())) {
-                auto volume_type = (*m_objects)[obj_idx]->volumes[vol_idx]->type();
-                if (volume_type != ModelVolumeType::MODEL_PART && volume_type != ModelVolumeType::PARAMETER_MODIFIER)
+                const ModelVolume *volume = (*m_objects)[obj_idx]->volumes[vol_idx];
+                if (! volume->is_model_part() && ! volume->is_region_modifier())
                     continue;
             }
         }
@@ -7233,45 +7330,122 @@ void set_import_volume_order(ModelObject& object, bool sort_names)
         parts[i]->import_display_order = static_cast<int>(i);
 }
 
-void ObjectList::order_objects(ObjectOrder order, bool all_plates)
+std::vector<ModelObject*> plate_order(const std::vector<ModelObject*>& objects, const std::function<int(size_t)>& plate_of, int plate,
+                                      ObjectOrder order, bool descending)
+{
+    std::map<int, std::vector<size_t>> slots; // each plate's list positions, in order
+    for (size_t obj_idx = 0; obj_idx < objects.size(); ++obj_idx)
+        if (const int on = plate_of(obj_idx); on >= 0 && (plate < 0 || on == plate))
+            slots[on].push_back(obj_idx);
+    std::vector<ModelObject*> out = objects;
+    for (const auto& [on, positions] : slots) {
+        std::vector<ModelObject*> plate_objects;
+        for (size_t obj_idx : positions)
+            plate_objects.push_back(objects[obj_idx]);
+        sort_objects(plate_objects, order, descending);
+        for (size_t i = 0; i < positions.size(); ++i)
+            out[positions[i]] = plate_objects[i];
+    }
+    return out;
+}
+
+void move_object_in_list(std::vector<ModelObject*>& objects, int from, int to)
+{
+    const int delta = to < from ? -1 : 1;
+    for (int id = from; id != to; id += delta)
+        std::swap(objects[id], objects[id + delta]);
+}
+
+Ops::Outcome<std::vector<ObjectMove>> object_order_moves(const std::vector<int>& plate_of, int plate, const std::vector<int>& order)
+{
+    const int count = int(plate_of.size());
+    std::set<int> named;
+    for (const int object : order) {
+        if (count == 0)
+            return Ops::Refusal{Ops::RefusalKind::Precondition, "no_such_object", L("The project has no objects.")};
+        if (object < 0 || object >= count)
+            return Ops::Refusal{Ops::RefusalKind::Precondition, "no_such_object",
+                                // TRN %1% is the object index asked for, %2% the last object's.
+                                L("Object %1% does not exist: the project has objects 0 to %2%."),
+                                {std::to_string(object), std::to_string(count - 1)}};
+        if (plate_of[std::size_t(object)] != plate)
+            return Ops::Refusal{Ops::RefusalKind::Precondition, "object_not_on_plate",
+                                // TRN %1% is an object's index, %2% a plate's.
+                                L("Object %1% is not on plate %2%."), {std::to_string(object), std::to_string(plate)}};
+        if (!named.insert(object).second)
+            return Ops::Refusal{Ops::RefusalKind::Precondition, "order_repeats_object",
+                                // TRN %1% is an object's index.
+                                L("The order names object %1% twice."), {std::to_string(object)}};
+    }
+    std::vector<std::string> missing;
+    for (int object = 0; object < count; ++object)
+        if (plate_of[std::size_t(object)] == plate && named.count(object) == 0)
+            missing.push_back(std::to_string(object));
+    if (!missing.empty()) {
+        std::string list;
+        for (const std::string& object : missing)
+            list += (list.empty() ? "" : ", ") + object;
+        return Ops::Refusal{Ops::RefusalKind::Precondition, "order_misses_object",
+                            // TRN %1% is a plate's index, %2% the indices of the objects left out, separated by commas.
+                            L("The order leaves out objects of plate %1%: %2%. Name each of its objects once."),
+                            {std::to_string(plate), list}, missing};
+    }
+
+    // Each object in turn is dropped on the object that holds its place, as the list's positions stand after the drops
+    // before it.
+    std::vector<int>        listed(plate_of.size());
+    std::vector<ObjectMove> moves;
+    for (int position = 0; position < count; ++position)
+        listed[std::size_t(position)] = position;
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        int seen = -1, to = -1, from = -1;
+        for (int position = 0; position < count; ++position) {
+            const int object = listed[std::size_t(position)];
+            if (plate_of[std::size_t(object)] == plate && ++seen == int(k))
+                to = position;
+            if (object == order[k])
+                from = position;
+        }
+        if (from == to)
+            continue;
+        moves.push_back({from, to});
+        const int delta = to < from ? -1 : 1;
+        for (int id = from; id != to; id += delta)
+            std::swap(listed[std::size_t(id)], listed[std::size_t(id + delta)]);
+    }
+    return moves;
+}
+
+void ObjectList::order_objects(ObjectOrder order, bool all_plates, int plate, std::optional<bool> descending)
 {
     Plater* plater = wxGetApp().plater();
     if (!plater->get_view3D_canvas3D()->get_gizmos_manager().check_gizmos_closed_except(GLGizmosManager::Undefined))
         return;
 
     PartPlateList& plates     = plater->get_partplate_list();
-    const int      curr_plate = plates.get_curr_plate_index();
-    auto sorted = [&](bool descending) {
-        std::vector<ModelObject*> objects = *m_objects;
-        for (int plate_idx = 0; plate_idx < plates.get_plate_count(); ++plate_idx) {
-            if (!all_plates && plate_idx != curr_plate)
-                continue;
-            // Sort within the list positions the plate already holds, so other plates keep their order.
-            std::vector<size_t>       slots;
-            std::vector<ModelObject*> plate_objects;
-            for (size_t obj_idx = 0; obj_idx < objects.size(); ++obj_idx)
-                if (plates.find_instance(int(obj_idx), 0) == plate_idx) {
-                    slots.push_back(obj_idx);
-                    plate_objects.push_back(objects[obj_idx]);
-                }
-            sort_objects(plate_objects, order, descending);
-            for (size_t i = 0; i < slots.size(); ++i)
-                objects[slots[i]] = plate_objects[i];
-        }
-        return objects;
-    };
-    // Choosing the order the objects already have reverses it.
-    std::vector<ModelObject*> objects = sorted(false);
-    if (objects == *m_objects)
+    const int      sort_plate = plate >= 0 ? plate : plates.get_curr_plate_index();
+    const auto     plate_of   = [&plates](size_t obj_idx) { return plates.find_instance(int(obj_idx), 0); };
+    const auto     sorted     = [&](bool descending) { return plate_order(*m_objects, plate_of, all_plates ? -1 : sort_plate, order, descending); };
+    std::vector<ModelObject*> objects = sorted(descending.value_or(false));
+    // Choosing the order the objects already have reverses it, unless the direction is given.
+    if (!descending && objects == *m_objects)
         objects = sorted(true);
 
     if (objects != *m_objects) {
         take_snapshot(_u8L("Object order changed"));
         *m_objects = std::move(objects);
-        plates.reload_all_objects(false, all_plates ? -1 : curr_plate);
+        plates.reload_all_objects(false, all_plates ? -1 : sort_plate);
     }
     // Rebuilt even when the order holds: an object moved to another plate is listed last there.
     reload_all_plates();
+}
+
+void ObjectList::move_object(int from, int to, int plate)
+{
+    move_object_in_list(*m_objects, from, to);
+    select_item(m_objects_model->ReorganizeObjects(from, to));
+    wxGetApp().plater()->get_partplate_list().reload_all_objects(false, plate);
+    changed_object(from);
 }
 
 void ObjectList::on_plate_selected(int plate_index)
@@ -7282,8 +7456,15 @@ void ObjectList::on_plate_selected(int plate_index)
     if (sel == item)
         return;
 
+    // Orca: refresh the sidebar as select_item() does, or Plate Settings keeps showing the previous plate.
+    // select_items() sets the flag itself and refreshes after this returns.
+    const bool already_guarded = m_prevent_list_events;
+    m_prevent_list_events = true;
     UnselectAll();
     Select(item);
+    if (!already_guarded)
+        part_selection_changed();
+    m_prevent_list_events = already_guarded;
 }
 
 //BBS: notify partplate the instance added/updated
@@ -7362,6 +7543,8 @@ void ObjectList::toggle_printable_state()
     // BBS: remove snapshot name "Set Printable group", "Set Unprintable group", "Set Printable"...
     take_snapshot("");
 
+    // An object row sets every instance of its object, an instance row its instance alone.
+    Ops::Targets        rows;
     std::vector<size_t> obj_idxs;
     for (auto item : sels)
     {
@@ -7370,22 +7553,18 @@ void ObjectList::toggle_printable_state()
             continue;
 
         obj_idx = m_objects_model->GetObjectIdByItem(item);
-        ModelObject* obj = object(obj_idx);
-
         obj_idxs.emplace_back(static_cast<size_t>(obj_idx));
-
-        // set printable value for selected instance/instances in object
-        if (type == itInstance) {
-            inst_idx = m_objects_model->GetInstanceIdByItem(item);
-            obj->instances[m_objects_model->GetInstanceIdByItem(item)]->printable = printable;
-        }
+        if (type == itInstance)
+            rows.instances.emplace_back(obj_idx, m_objects_model->GetInstanceIdByItem(item));
         else
-            for (auto inst : obj->instances)
-                inst->printable = printable;
-
-        // update printable state in ObjectList
-        m_objects_model->SetObjectPrintableState(printable ? piPrintable : piUnprintable, item);
+            rows.objects.push_back(obj_idx);
     }
+    Ops::set_printable(wxGetApp().plater()->model(), rows, printable);
+
+    // update printable state in ObjectList
+    for (auto item : sels)
+        if (m_objects_model->GetItemType(item) & (itObject | itInstance))
+            m_objects_model->SetObjectPrintableState(printable ? piPrintable : piUnprintable, item);
 
     sort(obj_idxs.begin(), obj_idxs.end());
     obj_idxs.erase(unique(obj_idxs.begin(), obj_idxs.end()), obj_idxs.end());
@@ -7466,32 +7645,36 @@ ModelObject* ObjectList::object(const int obj_idx) const
 
 void ObjectList::apply_object_instance_transfrom_to_all_volumes(ModelObject *model_object, bool need_update_assemble_matrix)
 {
-    const Geometry::Transformation &instance_transformation  = model_object->instances[0]->get_transformation();
-    Vec3d                           original_instance_center = instance_transformation.get_offset();
+    // ORCA: Rotation, scale and mirror of the first instance, without its offset.
+    const Transform3d instance_matrix         = model_object->instances[0]->get_transformation().get_matrix_no_offset();
+    const Transform3d instance_inverse_matrix = instance_matrix.inverse();
 
-    if (need_update_assemble_matrix) {
-        // apply the instance_transform(except offset) to assemble_transform
-        Geometry::Transformation instance_transformation_copy = instance_transformation;
-        instance_transformation_copy.set_offset(Vec3d(0, 0, 0)); // remove the effect of offset
-        const Transform3d &instance_inverse_matrix = instance_transformation_copy.get_matrix().inverse();
-        const Transform3d &assemble_matrix         = model_object->instances[0]->get_assemble_transformation().get_matrix();
-        Transform3d        new_assemble_transform  = assemble_matrix * instance_inverse_matrix;
-        model_object->instances[0]->set_assemble_from_transform(new_assemble_transform);
-    }
-
-    // apply the instance_transform to volumn
-    const Transform3d &transformation_matrix = instance_transformation.get_matrix();
+    // ORCA: Apply this transform to the volumes.
     for (ModelVolume *volume : model_object->volumes) {
-        const Transform3d &volume_matrix = volume->get_matrix();
-        Transform3d        new_matrix    = transformation_matrix * volume_matrix;
+        const Transform3d new_matrix = instance_matrix * volume->get_matrix();
         volume->set_transformation(new_matrix);
     }
-    model_object->instances[0]->set_transformation(Geometry::Transformation());
 
+    // ORCA: Remove it from every instance, so that none of them moves: the volumes are shared by all instances.
+    for (ModelInstance *instance : model_object->instances) {
+        // ORCA: Skip instances without an assembly pose: setting one here would mark them as initialized.
+        if (need_update_assemble_matrix && instance->is_assemble_initialized()) {
+            const Transform3d new_assemble_transform = instance->get_assemble_transformation().get_matrix() * instance_inverse_matrix;
+            instance->set_assemble_from_transform(new_assemble_transform);
+        }
+
+        const Vec3d offset     = instance->get_offset();
+        Transform3d new_matrix = instance->get_transformation().get_matrix_no_offset() * instance_inverse_matrix;
+        // ORCA: Usual case, same rotation and scale as the first instance: exact identity instead of rounding noise.
+        if (new_matrix.isApprox(Transform3d::Identity()))
+            new_matrix.setIdentity();
+        new_matrix.translation() = offset;
+        instance->set_transformation(Geometry::Transformation(new_matrix));
+    }
+
+    // ORCA: The setters above do not invalidate the cached bounding boxes.
+    model_object->invalidate_bounding_box();
     model_object->ensure_on_bed();
-    // keep new instance center the same as the original center
-    model_object->translate(-original_instance_center);
-    model_object->translate_instances(original_instance_center);
 
     // update the cache data in selection to keep the data of ModelVolume and GLVolume are consistent
     wxGetApp().plater()->update();
