@@ -43,6 +43,10 @@ struct PlateGeometry
 // True when the feature is on and the plates use two or more printers.
 bool layout_active(PartPlateList& plates);
 
+// False when a plate's bed is wider or deeper than the first plate's: upstream's grid, sized for the first
+// plate's printer, then has no room for that plate's objects, so a project is saved with the rows instead.
+bool grid_holds_every_plate(PartPlateList& plates);
+
 // Where plate `index` goes. `index` may be the plate count: a plate about to be added from the current
 // plate (same printer). Empty when the layout is not active (upstream's grid applies).
 std::optional<Vec2d> layout_position(PartPlateList& plates, int index);

@@ -155,6 +155,18 @@ bool layout_active(PartPlateList& plates)
     return can_lay_out() && plates.get_plate_count() > 1 && uses_several_printers(entries(plates, false));
 }
 
+bool grid_holds_every_plate(PartPlateList& plates)
+{
+    if (!layout_active(plates))
+        return true;
+    const std::vector<Entry> all = entries(plates, false);
+    const PlateGeometry&     first = all.front().geometry;
+    for (const Entry& e : all)
+        if (e.geometry.width > first.width || e.geometry.depth > first.depth)
+            return false;
+    return true;
+}
+
 std::optional<Vec2d> layout_position(PartPlateList& plates, int index)
 {
     if (!can_lay_out() || index < 0 || index > plates.get_plate_count())
@@ -261,8 +273,9 @@ bool keep_object_placements(PartPlateList& plates, Model& model, const std::vect
         const BoundingBoxf3 bed      = plate->get_plate_box();
         const bool resized = std::abs(bed.size().x() - p.plate_size.x()) > EPSILON || std::abs(bed.size().y() - p.plate_size.y()) > EPSILON;
         // The selected plate whose bed changed got another printer: upstream centres its objects on the new
-        // bed. Every other plate keeps its objects where they were on it.
-        if (!(plate == current && resized)) {
+        // bed. Every other plate keeps its objects where they were on it, and so does every plate while the
+        // beds change only for a file to be written (suspend_plate_layout), which chooses no printer.
+        if (!(plate == current && resized && !temporary())) {
             const Vec3d origin = plate->get_origin();
             const Vec3d now    = instance->get_offset();
             const Vec3d spot(origin.x() + p.on_plate.x(), origin.y() + p.on_plate.y(), now.z());
