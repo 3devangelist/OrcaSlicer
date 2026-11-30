@@ -17,6 +17,18 @@ This is a test phase: expect bugs, and keep backups of your projects.
 
 ### What's new in this build
 
+- **Up to date with the official OrcaSlicer** (end of November 2026), with its
+  new Preferences and the reworked MCP server (the MCP tools have new names).
+- **Projects reopen with every object in its place.** Before, a project with a
+  plate whose printer has a larger bed than plate 1's (for example an A1 mini
+  on plate 1 and a 600 mm printer on plate 3) could reopen with objects on
+  another plate or off their plate, and saving could move the objects of the
+  selected plate.
+- **"Slice all" from MCP** now returns each plate's results instead of
+  stopping as "superseded".
+
+Earlier test build:
+
 - **Objects stay on their plates when a bed changes.** Before, choosing a much
   larger printer for one plate (for example from an A1 mini to a 600 mm
   printer) moved the objects of the other plates, and they could end up off
@@ -77,8 +89,9 @@ filaments takes the closest one (same material first, then the nearest
 colour), and a notification says what changed.
 
 **Project files.** The plates' printers are saved in the 3MF. The official
-OrcaSlicer still opens the file, with every object on its plate and plate 1's
-printer for all of them.
+OrcaSlicer still opens the file, with plate 1's printer for all plates. Objects
+stay on their plates there too, except on a plate whose bed is larger than
+plate 1's: the official OrcaSlicer cannot show beds of different sizes.
 
 **Not done yet:** undo (Ctrl+Z) of printer changes; the machine features need
 more testing with real printers.
@@ -115,6 +128,19 @@ projetos.
   perfis de sistema normais do OrcaSlicer: importe ou crie os seus.
 
 ### Novidades desta versão
+
+- **Atualizada com o OrcaSlicer oficial** (fim de novembro de 2026), com as
+  novas Preferências e o servidor MCP renovado (as ferramentas MCP mudaram de
+  nome).
+- **Os projetos reabrem com cada objeto no seu lugar.** Antes, um projeto com
+  uma placa cuja impressora tem uma base maior do que a da placa 1 (por
+  exemplo uma A1 mini na placa 1 e uma impressora de 600 mm na placa 3) podia
+  reabrir com objetos noutra placa ou fora da sua placa, e gravar podia mexer
+  nos objetos da placa selecionada.
+- **O "Slice all" por MCP** devolve agora os resultados de cada placa, em vez
+  de parar como "superseded".
+
+Versão de teste anterior:
 
 - **Os objetos ficam nas suas placas quando uma base muda.** Antes, escolher
   uma impressora muito maior para uma placa (por exemplo passar de uma A1 mini
@@ -176,8 +202,10 @@ filamentos fica com o mais parecido (primeiro o mesmo material, depois a cor
 mais próxima), e uma notificação diz o que mudou.
 
 **Ficheiros de projeto.** As impressoras das placas ficam gravadas no 3MF. O
-OrcaSlicer oficial continua a abrir o ficheiro, com cada objeto na sua placa e
-a impressora da placa 1 para todas.
+OrcaSlicer oficial continua a abrir o ficheiro, com a impressora da placa 1 para
+todas. Também lá os objetos ficam nas suas placas, exceto numa placa cuja base
+é maior do que a da placa 1: o OrcaSlicer oficial não consegue mostrar bases de
+tamanhos diferentes.
 
 **Ainda por fazer:** anular (Ctrl+Z) as mudanças de impressora; as funções de
 máquina precisam de mais testes com impressoras reais.
