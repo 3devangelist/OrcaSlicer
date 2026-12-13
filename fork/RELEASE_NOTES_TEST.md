@@ -15,7 +15,12 @@ This is a test phase: expect bugs, and keep backups of your projects.
 - No printer, filament or process profiles of anyone are included beyond
   OrcaSlicer's standard system profiles: import or create your own.
 
-### What's new in this build
+### What's new in version 4
+
+- **Up to date with the official OrcaSlicer of 13 December 2026** (211 new
+  official changes). The multi-printer features are the same as in version 3.
+
+Version 3:
 
 - **Up to date with the official OrcaSlicer** (end of November 2026), with its
   new Preferences and the reworked MCP server (the MCP tools have new names).
@@ -27,7 +32,7 @@ This is a test phase: expect bugs, and keep backups of your projects.
 - **"Slice all" from MCP** now returns each plate's results instead of
   stopping as "superseded".
 
-Earlier test build:
+Version 2:
 
 - **Objects stay on their plates when a bed changes.** Before, choosing a much
   larger printer for one plate (for example from an A1 mini to a 600 mm
@@ -127,7 +132,13 @@ projetos.
 - Não traz perfis de impressora, filamento ou processo de ninguém além dos
   perfis de sistema normais do OrcaSlicer: importe ou crie os seus.
 
-### Novidades desta versão
+### Novidades da versão 4
+
+- **Atualizada com o OrcaSlicer oficial de 13 de dezembro de 2026** (211
+  alterações oficiais novas). As funções de várias impressoras são as mesmas da
+  versão 3.
+
+Versão 3:
 
 - **Atualizada com o OrcaSlicer oficial** (fim de novembro de 2026), com as
   novas Preferências e o servidor MCP renovado (as ferramentas MCP mudaram de
@@ -140,7 +151,7 @@ projetos.
 - **O "Slice all" por MCP** devolve agora os resultados de cada placa, em vez
   de parar como "superseded".
 
-Versão de teste anterior:
+Versão 2:
 
 - **Os objetos ficam nas suas placas quando uma base muda.** Antes, escolher
   uma impressora muito maior para uma placa (por exemplo passar de uma A1 mini

@@ -1,16 +1,22 @@
 # [fork] Fork-only workflow (3devangelist/OrcaSlicer). Not part of upstream.
 #
 # Builds a test version for Windows x64 (portable zip only) and Linux x86_64
-# (AppImage only) and publishes them as a pre-release of THIS repository.
+# (AppImage only) and publishes it as the latest release of THIS repository.
 # No macOS, no ARM, no Flatpak, no unit test jobs, no profile checks, no NSIS
 # installer, no MSIX, no code signing, no nightly deploy.
+#
+# Owner's decision (2026-12-13): versions are numbered, so the latest is plain
+# to see: tag multiplacas-N, title "Multiplacas N (test) - based on OrcaSlicer
+# <version> of <date>", where the date is the last official commit merged in.
+# N is the next number after the highest multiplacas-N tag (the first three
+# test builds, test-20261110 to test-20261130b, are 1 to 3).
 #
 # The ref that is built is the one picked in "Use workflow from" (the
 # --ref of `gh workflow run`): the reusable build workflows check out the
 # triggering ref, so a separate ref input would not reach them.
 #
 #   gh workflow run fork_test_release.yml --repo 3devangelist/OrcaSlicer \
-#     --ref teste/mcp -f tag=test-20261110
+#     --ref teste/mcp
 #
 # Release notes come from fork/RELEASE_NOTES_TEST.md on the built ref.
 
@@ -19,8 +25,8 @@ name: Fork test release
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Tag of the new pre-release, e.g. test-20261110 (empty: test-YYYYMMDD of today)'
+      number:
+        description: 'Version number N (empty: the next one)'
         required: false
         type: string
         default: ''
@@ -42,24 +48,52 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      number: ${{ steps.tag.outputs.number }}
+      title: ${{ steps.tag.outputs.title }}
+      base: ${{ steps.tag.outputs.base }}
     steps:
-      - name: Resolve and check the tag
+      # Full history without file contents, to find the last official commit merged into the built ref.
+      - name: Checkout the history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Resolve and check the version
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_INPUT: ${{ inputs.tag }}
+          NUMBER_INPUT: ${{ inputs.number }}
         run: |
-          tag="${TAG_INPUT:-test-$(date -u +%Y%m%d)}"
-          if ! git check-ref-format "refs/tags/$tag" || [[ "$tag" =~ [[:space:]] ]]; then
-            echo "::error::'$tag' is not a valid tag name."
+          number="$NUMBER_INPUT"
+          if [ -z "$number" ]; then
+            last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' \
+                   | sed -n 's/^multiplacas-\([0-9]\+\)$/\1/p' | sort -n | tail -1)
+            number=$(( ${last:-3} + 1 ))
+          fi
+          if ! [[ "$number" =~ ^[0-9]+$ ]]; then
+            echo "::error::'$number' is not a version number."
             exit 1
           fi
+          tag="multiplacas-$number"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::A release '$tag' already exists in $GITHUB_REPOSITORY. Pick another tag."
+            echo "::error::A release '$tag' already exists in $GITHUB_REPOSITORY. Pick another number."
             exit 1
           fi
-          echo "Building $GITHUB_REF_NAME ($GITHUB_SHA) for pre-release '$tag' in $GITHUB_REPOSITORY"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The official OrcaSlicer is only read here, never written to.
+          git fetch --quiet --filter=blob:none https://github.com/OrcaSlicer/OrcaSlicer.git main
+          base_commit=$(git merge-base HEAD FETCH_HEAD)
+          base_date=$(git log -1 --format=%cs "$base_commit")
+          version=$(git show HEAD:version.inc | sed -n 's/.*SoftFever_VERSION "\([^"]*\)".*/\1/p')
+          base="OrcaSlicer $version of $base_date (${base_commit:0:10})"
+          title="Multiplacas $number (test) - based on OrcaSlicer $version of $base_date"
+          echo "Building $GITHUB_REF_NAME ($GITHUB_SHA) as '$title' ($tag) in $GITHUB_REPOSITORY"
+          {
+            echo "tag=$tag"
+            echo "number=$number"
+            echo "title=$title"
+            echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
 
   # Same call as build_all.yml's hosted Linux amd64 leg (empty arch keeps the
   # 'linux-clang' deps cache key). Deps are built on a cache miss and cached
@@ -95,7 +129,7 @@ jobs:
       fork-test-release: true
 
   release:
-    name: Create pre-release
+    name: Create release
     needs: [check, build_linux, build_windows]
     if: ${{ !cancelled() && success() && github.repository != 'OrcaSlicer/OrcaSlicer' }}
     runs-on: ubuntu-24.04
@@ -103,6 +137,10 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.check.outputs.tag }}
+      NUMBER: ${{ needs.check.outputs.number }}
+      TITLE: ${{ needs.check.outputs.title }}
+      BASE: ${{ needs.check.outputs.base }}
+      FILES: OrcaSlicer_Multiplacas_${{ needs.check.outputs.number }}
     steps:
       - name: Checkout the release notes
         uses: actions/checkout@v7
@@ -134,28 +172,34 @@ jobs:
         run: |
           test -f stage/OrcaSlicer/orca-slicer.exe || { echo "::error::orca-slicer.exe missing from the Windows artifact"; exit 1; }
           mkdir -p stage/OrcaSlicer/data_dir
-          (cd stage && zip -r -9 -q "../OrcaSlicer_fork_${TAG}_Windows_x64_portable.zip" OrcaSlicer)
-          unzip -l "OrcaSlicer_fork_${TAG}_Windows_x64_portable.zip" | grep -q ' OrcaSlicer/data_dir/$'
+          (cd stage && zip -r -9 -q "../${FILES}_Windows_x64_portable.zip" OrcaSlicer)
+          unzip -l "${FILES}_Windows_x64_portable.zip" | grep -q ' OrcaSlicer/data_dir/$'
 
       - name: Rename the AppImage
         run: |
           appimage=$(find stage/linux -maxdepth 1 -name 'OrcaSlicer_Linux_AppImage*.AppImage' | head -1)
           test -n "$appimage" || { echo "::error::AppImage missing from the Linux artifact"; exit 1; }
-          mv "$appimage" "OrcaSlicer_fork_${TAG}_Linux_x86_64.AppImage"
-          chmod +x "OrcaSlicer_fork_${TAG}_Linux_x86_64.AppImage"
+          mv "$appimage" "${FILES}_Linux_x86_64.AppImage"
+          chmod +x "${FILES}_Linux_x86_64.AppImage"
 
-      - name: Create the pre-release
+      # Not a pre-release: GitHub marks only a full release as "Latest", which is what shows which test build
+      # is the newest. The title and the notes still say it is a test build of a fork.
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp fork/RELEASE_NOTES_TEST.md notes.md
-          printf '\n---\n\nBuilt from `%s` at commit %s.\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" >> notes.md
+          {
+            printf '**Version %s** of this fork, based on the official %s: the changes below are made on top of it.\n\n' "$NUMBER" "$BASE"
+            printf '**Versão %s** deste fork, baseada no %s oficial: as alterações abaixo são feitas sobre ela.\n\n' "$NUMBER" "$BASE"
+            cat fork/RELEASE_NOTES_TEST.md
+            printf '\n---\n\nBuilt from `%s` at commit %s.\n' "$GITHUB_REF_NAME" "$GITHUB_SHA"
+          } > notes.md
           # --repo is this fork; --target pins the tag to the commit that was built.
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --prerelease \
-            --title "Test build $TAG (fork, not official OrcaSlicer)" \
+            --latest \
+            --title "$TITLE" \
             --notes-file notes.md \
-            "OrcaSlicer_fork_${TAG}_Windows_x64_portable.zip" \
-            "OrcaSlicer_fork_${TAG}_Linux_x86_64.AppImage"
+            "${FILES}_Windows_x64_portable.zip" \
+            "${FILES}_Linux_x86_64.AppImage"
