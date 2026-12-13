@@ -6,7 +6,7 @@
 # installer, no MSIX, no code signing, no nightly deploy.
 #
 # Owner's decision (2026-12-13): versions are numbered, so the latest is plain
-# to see: tag multiplacas-N, title "Multiplacas N (test) - based on OrcaSlicer
+# to see: tag multiplacas-N, title "Multiplacas N - based on OrcaSlicer
 # <version> of <date>", where the date is the last official commit merged in.
 # N is the next number after the highest multiplacas-N tag (the first three
 # test builds, test-20261110 to test-20261130b, are 1 to 3).
@@ -88,7 +88,7 @@ jobs:
           version=$(git show HEAD:version.inc | sed -n 's/.*SoftFever_VERSION "\([^"]*\)".*/\1/p')
           base="OrcaSlicer $version of $base_date (${base_commit:0:10})"
           base_pt="OrcaSlicer oficial $version de $base_date (${base_commit:0:10})"
-          title="Multiplacas $number (test) - based on OrcaSlicer $version of $base_date"
+          title="Multiplacas $number - based on OrcaSlicer $version of $base_date"
           echo "Building $GITHUB_REF_NAME ($GITHUB_SHA) as '$title' ($tag) in $GITHUB_REPOSITORY"
           {
             echo "tag=$tag"
