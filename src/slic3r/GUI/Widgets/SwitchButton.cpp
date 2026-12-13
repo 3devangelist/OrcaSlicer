@@ -50,7 +50,7 @@ SwitchButton::SwitchButton(wxWindow* parent, wxWindowID id)
 	, m_off(this, "toggle_off", 16)
     , text_color(std::pair{0xfffffe, (int) StateColor::Checked}, std::pair{0x6B6B6B, (int) StateColor::Normal})
 	, track_color(0xD9D9D9)
-    , thumb_color(std::pair{0xFF6D00, (int) StateColor::Checked}, std::pair{0xD9D9D9, (int) StateColor::Normal})
+    , thumb_color(std::pair{0x009688, (int) StateColor::Checked}, std::pair{0xD9D9D9, (int) StateColor::Normal})
 {
 	SetBackgroundColour(StaticBox::GetParentBackgroundColor(parent));
 	Bind(wxEVT_TOGGLEBUTTON, [this](auto& e) { update(); e.Skip(); });
@@ -252,18 +252,18 @@ ModeSwitchButton::ModeSwitchButton(wxWindow* parent, wxWindowID id)
     border_color = StateColor(
         std::make_pair(wxColour("#D9D9D9"), (int) StateColor::Disabled),
         std::make_pair(wxColour("#D9D9D9"), (int) StateColor::Hovered | ~StateColor::Focused),
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Focused),
+        std::make_pair(wxColour("#26A69A"), (int) StateColor::Focused),
         std::make_pair(wxColour("#D9D9D9"), (int) StateColor::Normal)
     );
     track_background = StateColor(
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Disabled),
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Normal)
+        std::make_pair(wxColour("#009688"), (int) StateColor::Disabled),
+        std::make_pair(wxColour("#009688"), (int) StateColor::Normal)
     );
     track_border = StateColor(
         std::make_pair(wxColour("#D9D9D9"), (int) StateColor::Disabled),
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Hovered | ~StateColor::Focused),
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Focused),
-        std::make_pair(wxColour("#FF6D00"), (int) StateColor::Normal)
+        std::make_pair(wxColour("#009688"), (int) StateColor::Hovered | ~StateColor::Focused),
+        std::make_pair(wxColour("#26A69A"), (int) StateColor::Focused),
+        std::make_pair(wxColour("#009688"), (int) StateColor::Normal)
     );
     dot_active = StateColor(
         std::make_pair(wxColour("#FFFEFE"), (int) StateColor::Disabled),
@@ -565,26 +565,28 @@ void SwitchBoard::render(wxDC &dc)
 
 void SwitchBoard::doRender(wxDC &dc)
 {
-    wxColour disable_color = wxColour(0xCECECE);
+    wxColour track_bg      = StateColor::darkModeColorFor(wxColour("#D9D9D9"));
+    wxColour disabled_bg   = StateColor::darkModeColorFor(wxColour("#DFDFDF"));
+    wxColour disabled_fg   = StateColor::darkModeColorFor(wxColour("#6B6A6A"));
+    wxColour text_color    = StateColor::darkModeColorFor(wxColour("#363636"));
+    wxColour active_btn_bg = StateColor::darkModeColorFor(wxColour("#009688"));
+    wxColour active_btn_fg = wxColour("#FEFEFE");
+
+    int border_w = FromDIP(1);
+    int radius   = GetSize().y / 2;
 
     dc.SetPen(*wxTRANSPARENT_PEN);
 
-    if (is_enable) {dc.SetBrush(wxBrush(0xeeeeee));
-    } else {dc.SetBrush(disable_color);}
-    dc.DrawRoundedRectangle(0, 0, GetSize().x, GetSize().y, 8);
+    dc.SetBrush(wxBrush(track_bg));
+    dc.DrawRoundedRectangle(0, 0, GetSize().x, GetSize().y, radius);
 
-	/*left*/
+    /*left*/
     if (switch_left) {
-        is_enable ? dc.SetBrush(wxBrush(wxColour(255, 109, 0))) : dc.SetBrush(disable_color);
-        dc.DrawRoundedRectangle(0, 0, GetSize().x / 2, GetSize().y, 8);
+        dc.SetBrush(wxBrush(is_enable ? active_btn_bg : disabled_bg));
+        dc.DrawRoundedRectangle(border_w, border_w, GetSize().x / 2 - border_w * 2, GetSize().y - border_w * 2, radius);
 	}
 
-    if (switch_left) {
-		dc.SetTextForeground(*wxWHITE);
-    } else {
-        dc.SetTextForeground(0x333333);
-	}
-
+    dc.SetTextForeground(switch_left ? (is_enable ? active_btn_fg : disabled_fg) : text_color);
     dc.SetFont(::Label::Body_13);
     Slic3r::GUI::WxFontUtils::get_suitable_font_size(0.6 * GetSize().GetHeight(), dc);
 
@@ -593,17 +595,12 @@ void SwitchBoard::doRender(wxDC &dc)
 
 	/*right*/
     if (switch_right) {
-        if (is_enable) {dc.SetBrush(wxBrush(wxColour(255, 109, 0)));
-        } else {dc.SetBrush(disable_color);}
-        dc.DrawRoundedRectangle(GetSize().x / 2, 0, GetSize().x / 2, GetSize().y, 8);
+        dc.SetBrush(wxBrush(is_enable ? active_btn_bg : disabled_bg));
+        dc.DrawRoundedRectangle(GetSize().x / 2 + border_w, border_w, GetSize().x / 2 - border_w * 2, GetSize().y - border_w * 2, radius);
 	}
 
     auto right_txt_size = dc.GetTextExtent(rightLabel);
-    if (switch_right) {
-        dc.SetTextForeground(*wxWHITE);
-    } else {
-        dc.SetTextForeground(0x333333);
-    }
+    dc.SetTextForeground(switch_right ? (is_enable ? active_btn_fg : disabled_fg) : text_color);
     dc.DrawText(rightLabel, wxPoint((GetSize().x / 2 - right_txt_size.x) / 2 + GetSize().x / 2, (GetSize().y - right_txt_size.y) / 2));
 
 }
@@ -613,19 +610,9 @@ void SwitchBoard::on_left_down(wxMouseEvent &evt)
     if (!is_enable) {
         return;
     }
-    int index = -1;
-    auto pos = ClientToScreen(evt.GetPosition());
-    auto rect = ClientToScreen(wxPoint(0, 0));
 
-    if (pos.x > 0 && pos.x < rect.x + GetSize().x / 2) {
-        switch_left = true;
-        switch_right = false;
-        index = 1;
-    } else {
-        switch_left  = false;
-        switch_right = true;
-        index = 0;
-    }
+    switch_left  = evt.GetPosition().x < GetSize().GetWidth() / 2;
+    switch_right = !switch_left;
 
     if (auto_disable_when_switch)
     {
@@ -634,7 +621,7 @@ void SwitchBoard::on_left_down(wxMouseEvent &evt)
     Refresh();
 
     wxCommandEvent event(wxCUSTOMEVT_SWITCH_POS);
-    event.SetInt(index);
+    event.SetInt(switch_left ? 1 : 0);
     wxPostEvent(this, event);
 }
 
@@ -654,7 +641,7 @@ MultiSwitchButton::MultiSwitchButton(wxWindow *parent, wxWindowID id, const wxPo
     : StaticBox(parent, id, pos, size, style)
     , m_bg_color(StateColor(
           std::make_pair(0xD9D9D9, (int) StateColor::NotChecked),
-          std::make_pair(0xFF6D00, (int) StateColor::Normal)))
+          std::make_pair(0x009688, (int) StateColor::Normal)))
     , m_text_color(StateColor(
           std::make_pair(0x6B6B6B, (int) StateColor::NotChecked),
           std::make_pair(0xFFFFFE, (int) StateColor::Normal)))
