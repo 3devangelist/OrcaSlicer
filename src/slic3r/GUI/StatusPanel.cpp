@@ -5055,7 +5055,7 @@ void StatusPanel::on_switch_speed(wxCommandEvent &event)
     StepCtrl *step = new StepCtrl(popUp, wxID_ANY);
     step->SetBackgroundColor(StateColor::darkModeColorFor(0xFFFFFF));
     step->SetBorderWidth(2);
-    step->SetBorderColor(StateColor::darkModeColorFor(wxColour("#009688")));
+    step->SetBorderColor(StateColor::darkModeColorFor(wxColour("#FF6D00")));
     wxSizer *sizer = new wxBoxSizer(wxHORIZONTAL);
     sizer->Add(step, 1, wxEXPAND, 0);
     popUp->SetSizer(sizer);
