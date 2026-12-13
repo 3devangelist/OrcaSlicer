@@ -51,6 +51,7 @@ jobs:
       number: ${{ steps.tag.outputs.number }}
       title: ${{ steps.tag.outputs.title }}
       base: ${{ steps.tag.outputs.base }}
+      base_pt: ${{ steps.tag.outputs.base_pt }}
     steps:
       # Full history without file contents, to find the last official commit merged into the built ref.
       - name: Checkout the history
@@ -86,6 +87,7 @@ jobs:
           base_date=$(git log -1 --format=%cs "$base_commit")
           version=$(git show HEAD:version.inc | sed -n 's/.*SoftFever_VERSION "\([^"]*\)".*/\1/p')
           base="OrcaSlicer $version of $base_date (${base_commit:0:10})"
+          base_pt="OrcaSlicer oficial $version de $base_date (${base_commit:0:10})"
           title="Multiplacas $number (test) - based on OrcaSlicer $version of $base_date"
           echo "Building $GITHUB_REF_NAME ($GITHUB_SHA) as '$title' ($tag) in $GITHUB_REPOSITORY"
           {
@@ -93,6 +95,7 @@ jobs:
             echo "number=$number"
             echo "title=$title"
             echo "base=$base"
+            echo "base_pt=$base_pt"
           } >> "$GITHUB_OUTPUT"
 
   # Same call as build_all.yml's hosted Linux amd64 leg (empty arch keeps the
@@ -140,6 +143,7 @@ jobs:
       NUMBER: ${{ needs.check.outputs.number }}
       TITLE: ${{ needs.check.outputs.title }}
       BASE: ${{ needs.check.outputs.base }}
+      BASE_PT: ${{ needs.check.outputs.base_pt }}
       FILES: OrcaSlicer_Multiplacas_${{ needs.check.outputs.number }}
     steps:
       - name: Checkout the release notes
@@ -189,8 +193,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           {
-            printf '**Version %s** of this fork, based on the official %s: the changes below are made on top of it.\n\n' "$NUMBER" "$BASE"
-            printf '**Versão %s** deste fork, baseada no %s oficial: as alterações abaixo são feitas sobre ela.\n\n' "$NUMBER" "$BASE"
+            printf '**Version %s** of this fork, based on the official %s: the changes below are made on top of it. The newest version is the one marked "Latest".\n\n' "$NUMBER" "$BASE"
+            printf '**Versão %s** deste fork, baseada no %s: as alterações abaixo são feitas sobre ela. A versão mais recente é a marcada "Latest".\n\n' "$NUMBER" "$BASE_PT"
             cat fork/RELEASE_NOTES_TEST.md
             printf '\n---\n\nBuilt from `%s` at commit %s.\n' "$GITHUB_REF_NAME" "$GITHUB_SHA"
           } > notes.md
